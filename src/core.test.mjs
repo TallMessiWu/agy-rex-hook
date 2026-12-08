@@ -5,13 +5,18 @@ import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
 	buildNamingInstructions,
+	computeLayoutSignature,
 	computeStateSignature,
+	describePane,
 	detectRexCreateCommand,
+	enrichInspectWithBlockInfo,
 	extractCreatedIdsFromOutput,
 	loadStore,
+	normalizeTerminalTitle,
 	parseSessionInspect,
 	performLockToggle,
 	performProtectedRename,
+	probePane,
 	pruneStoreEntries,
 	registerAutoManagedCreatedTargets,
 	resolveTargetOwnership,
@@ -75,6 +80,203 @@ describe("parseSessionInspect", () => {
 		assert.equal(parsed.windows.length, 2);
 		assert.equal(parsed.currentWindow.windowId, "window:w2");
 		assert.equal(parsed.currentWindow.blockCount, 2);
+		assert.deepEqual(parsed.currentWindow.blocks, [
+			{ blockId: "block:b2", label: "" },
+			{ blockId: "block:b3", label: "" },
+		]);
+	});
+
+	it("collects block labels", () => {
+		const raw = JSON.stringify({
+			session_id: "session:s1",
+			label: "x",
+			windows: [
+				{
+					window_id: "window:w1",
+					label: "Tab 1",
+					layers: [{ blocks: [{ block_id: "block:b1", label: " shell " }] }],
+				},
+			],
+		});
+		const parsed = parseSessionInspect(raw, "block:b1");
+		assert.deepEqual(parsed.windows[0].blocks, [{ blockId: "block:b1", label: "shell" }]);
+	});
+});
+
+function makeFakeRex(table, calls = []) {
+	return async (args) => {
+		calls.push(args);
+		const [, , , blockId, method] = args;
+		const entry = table[blockId]?.[method];
+		return entry === undefined ? null : JSON.stringify(entry);
+	};
+}
+
+describe("pane layout context", () => {
+	it("normalizeTerminalTitle strips spinner/status prefixes and truncates", () => {
+		assert.equal(normalizeTerminalTitle("\u280b  Fix `login` bug"), "Fix 'login' bug");
+		assert.equal(normalizeTerminalTitle("\u2733 Claude Code"), "Claude Code");
+		assert.equal(normalizeTerminalTitle(""), "");
+		assert.equal(normalizeTerminalTitle(undefined), "");
+		const long = normalizeTerminalTitle("a".repeat(200));
+		assert.equal(Array.from(long).length, 81);
+		assert.ok(long.endsWith("\u2026"));
+	});
+
+	it("probePane prefers title, falls back to foreground process", async () => {
+		const fake = makeFakeRex({
+			"block:t": { title: { title: "\u03c0 - Clash TUN" } },
+			"block:z": {
+				title: { title: "" },
+				process: { foreground: { name: "zsh", argv0: "-zsh", cwd: "/Users/x/Codes" } },
+			},
+			"block:n": {
+				title: { title: "" },
+				process: { foreground: { name: "node", argv0: "pi", cwd: "/Users/x/proj" } },
+			},
+		});
+		assert.deepEqual(await probePane("block:t", fake), { probed: true, title: "\u03c0 - Clash TUN" });
+		assert.deepEqual(await probePane("block:z", fake), {
+			probed: true,
+			program: "zsh",
+			cwd: "Codes",
+			isShell: true,
+		});
+		assert.deepEqual(await probePane("block:n", fake), {
+			probed: true,
+			program: "pi",
+			cwd: "proj",
+			isShell: false,
+		});
+		assert.deepEqual(await probePane("block:missing", fake), { probed: false });
+	});
+
+	it("enrichInspectWithBlockInfo skips the current block and honors maxProbes", async () => {
+		const calls = [];
+		const fake = makeFakeRex(
+			{
+				"block:b2": { title: { title: "other task" } },
+				"block:b3": { title: { title: "third" } },
+			},
+			calls,
+		);
+		const inspect = makeInspect({
+			windows: [
+				{
+					windowId: "window:w1",
+					label: "Window 1",
+					blockIds: ["block:b1", "block:b2", "block:b3"],
+					blocks: [
+						{ blockId: "block:b1", label: "shell" },
+						{ blockId: "block:b2", label: "shell" },
+						{ blockId: "block:b3", label: "shell" },
+					],
+					blockCount: 3,
+				},
+			],
+		});
+		const enriched = await enrichInspectWithBlockInfo(inspect, fake, {
+			maxProbes: 1,
+			currentBlockId: "block:b1",
+		});
+		assert.equal(calls.some((a) => a.includes("block:b1")), false);
+		const blocks = enriched.windows[0].blocks;
+		assert.equal(blocks[0].isSelf, true);
+		assert.equal(blocks[1].info.title, "other task");
+		assert.equal(blocks[2].skipped, true);
+		assert.equal(enriched.currentWindow.windowId, "window:w1");
+		// input not mutated
+		assert.equal(inspect.windows[0].blocks[1].info, undefined);
+	});
+
+	it("describePane formats each case", () => {
+		assert.equal(describePane({ blockId: "b", label: "", isSelf: true }), "this conversation (you)");
+		assert.equal(
+			describePane({ blockId: "b", label: "shell", info: { title: "hi" } }),
+			'"hi"',
+		);
+		assert.equal(
+			describePane({
+				blockId: "b",
+				label: "",
+				info: { program: "zsh", cwd: "Codes", isShell: true },
+			}),
+			"idle shell (zsh, in Codes)",
+		);
+		assert.equal(
+			describePane({ blockId: "b", label: "", info: { program: "vim", cwd: "src", isShell: false } }),
+			"vim (in src)",
+		);
+		assert.equal(describePane({ blockId: "b", label: "", skipped: true }), "(not inspected)");
+		assert.equal(describePane({ blockId: "b", label: "" }), "(no info)");
+		assert.equal(
+			describePane({ blockId: "b", label: "logs", info: { title: "tail" } }),
+			'`logs` \u2014 "tail"',
+		);
+	});
+
+	it("buildNamingInstructions renders the session layout", async () => {
+		const fake = makeFakeRex({
+			"block:b2": { title: { title: "\u03c0 - Clash TUN \u6a21\u5f0f\u4e0b rex \u65e0\u6cd5\u767b\u5f55 Tailscale - Codes" } },
+			"block:b3": {
+				title: { title: "" },
+				process: { foreground: { name: "zsh", argv0: "-zsh", cwd: "/Users/x/Codes" } },
+			},
+		});
+		const inspect = makeInspect({
+			windows: [
+				{
+					windowId: "window:w1",
+					label: "agy\u81ea\u52a8\u5316\u529f\u80fd",
+					blockIds: ["block:b1"],
+					blocks: [{ blockId: "block:b1", label: "shell" }],
+					blockCount: 1,
+				},
+				{
+					windowId: "window:w2",
+					label: "Window b355c147",
+					blockIds: ["block:b2"],
+					blocks: [{ blockId: "block:b2", label: "shell" }],
+					blockCount: 1,
+				},
+				{
+					windowId: "window:w3",
+					label: "Window 497b1c3e",
+					blockIds: ["block:b3"],
+					blocks: [{ blockId: "block:b3", label: "shell" }],
+					blockCount: 1,
+				},
+			],
+		});
+		inspect.currentWindow = inspect.windows[0];
+		const enriched = await enrichInspectWithBlockInfo(inspect, fake, { currentBlockId: "block:b1" });
+		const text = buildNamingInstructions(enriched, "auto-managed", "auto-managed");
+		assert.match(text, /3 tabs/);
+		assert.match(text, /1 pane\)/);
+		assert.match(text, /Session layout/);
+		assert.match(text, /Tab `agy\u81ea\u52a8\u5316\u529f\u80fd` \(current tab\):\n {2}- this conversation \(you\)/);
+		assert.match(text, /Tab `Window b355c147` \(default name\):\n {2}- "\u03c0 - Clash TUN/);
+		assert.match(text, /idle shell \(zsh, in Codes\)/);
+		assert.match(text, /pass `sessionLabel` in the same/);
+		assert.doesNotMatch(text, /Other named tabs/);
+
+		const single = buildNamingInstructions(makeInspect(), "auto-managed", "auto-managed");
+		assert.match(single, /1 tab[;)]/);
+		assert.match(single, /1 pane\)/);
+
+		const locked = buildNamingInstructions(enriched, "manual-locked", "manual-locked");
+		assert.doesNotMatch(locked, /Session layout/);
+	});
+
+	it("layout signature ignores the current tab label but tracks pane info", () => {
+		const base = makeInspect();
+		const a = computeLayoutSignature(base);
+		const b = computeLayoutSignature(
+			makeInspect({
+				currentWindow: { ...base.currentWindow, label: "renamed" },
+			}),
+		);
+		assert.equal(a, b);
 	});
 });
 
@@ -490,5 +692,42 @@ describe("pruneStoreEntries & instructions", () => {
 		assert.match(text, /`PR检视`/);
 		assert.doesNotMatch(text, /4-10 characters/);
 		assert.doesNotMatch(text, /PR检视意见/);
+	});
+});
+
+describe("layout-aware PreInvocation", () => {
+	it("re-injects only when the enriched pane layout changes", async () => {
+		const dir = makeTempDir();
+		const storePath = path.join(dir, "labels.json");
+		const inspect = makeInspect({ sessionLabel: "Onboarding" });
+		let paneTitle = "task A";
+		const deps = {
+			isInRex: () => true,
+			storePath,
+			server: "local",
+			tmpDir: dir,
+			getBaseContext: async () => "ctx",
+			inspect: async () => inspect,
+			pruneClosedEntries: async () => 0,
+			enrichInspect: async (i) => ({
+				...i,
+				windows: i.windows.map((w) => ({
+					...w,
+					blocks: [{ blockId: "block:b9", label: "shell", info: { title: paneTitle } }],
+				})),
+				currentWindow: i.currentWindow,
+			}),
+		};
+
+		const start = await handleHookEvent({ hookEventName: "SessionStart", conversationId: "c-l" }, deps);
+		assert.match(start.injectSteps[0].systemMessage.systemMessage, /task A/);
+
+		const same = await handleHookEvent({ hookEventName: "PreInvocation", conversationId: "c-l" }, deps);
+		assert.deepEqual(same, {});
+
+		paneTitle = "task B";
+		const changed = await handleHookEvent({ hookEventName: "PreInvocation", conversationId: "c-l" }, deps);
+		assert.equal(changed.injectSteps.length, 1);
+		assert.match(changed.injectSteps[0].systemMessage.systemMessage, /task B/);
 	});
 });

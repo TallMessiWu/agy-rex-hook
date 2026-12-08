@@ -17,8 +17,10 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
 	buildNamingInstructions,
+	computeLayoutSignature,
 	computeStateSignature,
 	detectRexCreateCommand,
+	enrichInspectWithBlockInfo,
 	extractCreatedIdsFromOutput,
 	extractTargetSessionFromCommand,
 	getRexBaseContext,
@@ -116,6 +118,11 @@ export async function handleHookEvent(payload, deps = {}) {
 			? async () => null
 			: () => listLiveSessionIds(deps.execRex));
 	const baseContextFn = deps.getBaseContext ?? getRexBaseContext;
+	const enrichFn =
+		deps.enrichInspect ??
+		(deps.inspect && !deps.execRex
+			? async (i) => i
+			: (i) => enrichInspectWithBlockInfo(i, deps.execRex));
 	const pruneFn = deps.pruneClosedEntries ?? pruneClosedEntries;
 	const storePath = deps.storePath;
 	const server = deps.server;
@@ -135,9 +142,11 @@ export async function handleHookEvent(payload, deps = {}) {
 			const { sessionMode, windowMode } = resolveInspectModes(inspect, storePath, server);
 			await pruneFn(inspect, { storePath, server, execRex: deps.execRex }).catch(() => {});
 
+			const enriched = (await enrichFn(inspect)) ?? inspect;
 			const signature = computeStateSignature(inspect, sessionMode, windowMode);
 			saveConvSnapshot(snapshotPath, {
 				signature,
+				layoutSig: computeLayoutSignature(enriched),
 				inspect,
 				sessionMode,
 				windowMode,
@@ -146,7 +155,7 @@ export async function handleHookEvent(payload, deps = {}) {
 				updatedAt: Date.now(),
 			});
 
-			const text = [baseContext, buildNamingInstructions(inspect, sessionMode, windowMode)].join(
+			const text = [baseContext, buildNamingInstructions(enriched, sessionMode, windowMode)].join(
 				"\n\n",
 			);
 			return {
@@ -159,7 +168,9 @@ export async function handleHookEvent(payload, deps = {}) {
 			if (!inspect) return {};
 
 			const { sessionMode, windowMode } = resolveInspectModes(inspect, storePath, server);
+			const enriched = (await enrichFn(inspect)) ?? inspect;
 			const signature = computeStateSignature(inspect, sessionMode, windowMode);
+			const layoutSig = computeLayoutSignature(enriched);
 			const prev = loadConvSnapshot(snapshotPath);
 			const liveIdsArr = liveSessionIds
 				? [...liveSessionIds]
@@ -173,6 +184,7 @@ export async function handleHookEvent(payload, deps = {}) {
 				const baseContext = await baseContextFn();
 				saveConvSnapshot(snapshotPath, {
 					signature,
+					layoutSig,
 					inspect,
 					sessionMode,
 					windowMode,
@@ -182,7 +194,7 @@ export async function handleHookEvent(payload, deps = {}) {
 				});
 				const parts = [];
 				if (baseContext) parts.push(baseContext);
-				parts.push(buildNamingInstructions(inspect, sessionMode, windowMode));
+				parts.push(buildNamingInstructions(enriched, sessionMode, windowMode));
 				return {
 					injectSteps: [{ systemMessage: { systemMessage: parts.join("\n\n") } }],
 				};
@@ -190,6 +202,7 @@ export async function handleHookEvent(payload, deps = {}) {
 
 			saveConvSnapshot(snapshotPath, {
 				signature,
+				layoutSig,
 				inspect,
 				sessionMode,
 				windowMode,
@@ -198,7 +211,7 @@ export async function handleHookEvent(payload, deps = {}) {
 				updatedAt: Date.now(),
 			});
 
-			if (prev.signature === signature) {
+			if (prev.signature === signature && (prev.layoutSig ?? null) === layoutSig) {
 				return {};
 			}
 
@@ -206,7 +219,7 @@ export async function handleHookEvent(payload, deps = {}) {
 				injectSteps: [
 					{
 						systemMessage: {
-							systemMessage: buildNamingInstructions(inspect, sessionMode, windowMode),
+							systemMessage: buildNamingInstructions(enriched, sessionMode, windowMode),
 						},
 					},
 				],
@@ -345,6 +358,7 @@ export async function handleHookEvent(payload, deps = {}) {
 				const { sessionMode, windowMode } = resolveInspectModes(live, storePath, server);
 				saveConvSnapshot(snapshotPath, {
 					signature: computeStateSignature(live, sessionMode, windowMode),
+					layoutSig: prev?.layoutSig ?? null,
 					inspect: live,
 					sessionMode,
 					windowMode,
@@ -404,6 +418,7 @@ export async function handleHookEvent(payload, deps = {}) {
 			const { sessionMode, windowMode } = resolveInspectModes(live, storePath, server);
 			saveConvSnapshot(snapshotPath, {
 				signature: computeStateSignature(live, sessionMode, windowMode),
+				layoutSig: prev?.layoutSig ?? null,
 				inspect: live,
 				sessionMode,
 				windowMode,
