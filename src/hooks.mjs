@@ -14,8 +14,9 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
+	buildCompletedNamingInstructions,
 	buildNamingInstructions,
 	computeLayoutSignature,
 	computeStateSignature,
@@ -31,13 +32,28 @@ import {
 	isInRex,
 	listLiveSessionIds,
 	pruneClosedEntries,
+	readExistingConversationTitle,
 	recordExternalShellRename,
 	registerAutoManagedCreatedTargets,
 	resolveInspectModes,
+	shouldMarkNamingDone,
 } from "./core.mjs";
 
 const SESSION_RENAME_RE = /\brex\b[\s\S]*\bsession\s+rename\b/;
 const WINDOW_RENAME_RE = /\brex\b[\s\S]*\bwindow\s+rename\b/;
+const CONV_RENAME_CMD_RE = /\brename-conversation\.mjs\b/;
+const DEFAULT_RENAME_CONV_SCRIPT = path.resolve(
+	path.dirname(fileURLToPath(import.meta.url)),
+	"rename-conversation.mjs",
+);
+
+function resolveAppDataDir(payload) {
+	const art = payload?.artifactDirectoryPath;
+	if (typeof art === "string" && art.trim()) {
+		return path.resolve(art.trim(), "..", "..");
+	}
+	return path.join(os.homedir(), ".gemini", "antigravity-cli");
+}
 
 export function getConvSnapshotPath(conversationId, tmpDir = os.tmpdir()) {
 	const safeId = (conversationId || "default").replace(/[^a-zA-Z0-9_-]/g, "_");
@@ -124,6 +140,15 @@ export async function handleHookEvent(payload, deps = {}) {
 			? async (i) => i
 			: (i) => enrichInspectWithBlockInfo(i, deps.execRex));
 	const pruneFn = deps.pruneClosedEntries ?? pruneClosedEntries;
+	const renameScript =
+		deps.renameConversationScript !== undefined
+			? deps.renameConversationScript
+			: DEFAULT_RENAME_CONV_SCRIPT;
+	const readConvTitleFn =
+		deps.readConvTitle ??
+		(deps.inspect && !deps.execRex
+			? () => null
+			: (id) => readExistingConversationTitle(id, resolveAppDataDir(payload)));
 	const storePath = deps.storePath;
 	const server = deps.server;
 	const tmpDir = deps.tmpDir ?? os.tmpdir();
@@ -142,6 +167,41 @@ export async function handleHookEvent(payload, deps = {}) {
 			const { sessionMode, windowMode } = resolveInspectModes(inspect, storePath, server);
 			await pruneFn(inspect, { storePath, server, execRex: deps.execRex }).catch(() => {});
 
+			const existingConversationTitle = await readConvTitleFn(convId);
+			const bothRexLocked =
+				sessionMode === "manual-locked" &&
+				(windowMode === null || windowMode === "manual-locked");
+			const needsConvTitle = Boolean(renameScript && !existingConversationTitle);
+
+			if (bothRexLocked && !needsConvTitle) {
+				const signature = computeStateSignature(inspect, sessionMode, windowMode);
+				saveConvSnapshot(snapshotPath, {
+					signature,
+					layoutSig: null,
+					inspect,
+					sessionMode,
+					windowMode,
+					liveSessionIds: liveSessionIds ? [...liveSessionIds] : null,
+					turnStartSnapshot: null,
+					namingDone: true,
+					namingPromptTurns: 0,
+					rexRenamed: false,
+					convTitleRenamed: false,
+					needsConvTitle: false,
+					existingConversationTitle,
+					updatedAt: Date.now(),
+				});
+				return {
+					injectSteps: [
+						{
+							systemMessage: {
+								systemMessage: [baseContext, buildCompletedNamingInstructions()].join("\n\n"),
+							},
+						},
+					],
+				};
+			}
+
 			const enriched = (await enrichFn(inspect)) ?? inspect;
 			const signature = computeStateSignature(inspect, sessionMode, windowMode);
 			saveConvSnapshot(snapshotPath, {
@@ -152,12 +212,22 @@ export async function handleHookEvent(payload, deps = {}) {
 				windowMode,
 				liveSessionIds: liveSessionIds ? [...liveSessionIds] : null,
 				turnStartSnapshot: null,
+				namingDone: false,
+				namingPromptTurns: 0,
+				rexRenamed: false,
+				convTitleRenamed: false,
+				needsConvTitle,
+				existingConversationTitle,
 				updatedAt: Date.now(),
 			});
 
-			const text = [baseContext, buildNamingInstructions(enriched, sessionMode, windowMode)].join(
-				"\n\n",
-			);
+			const text = [
+				baseContext,
+				buildNamingInstructions(enriched, sessionMode, windowMode, {
+					renameConversationScript: renameScript,
+					existingConversationTitle,
+				}),
+			].join("\n\n");
 			return {
 				injectSteps: [{ systemMessage: { systemMessage: text } }],
 			};
@@ -168,9 +238,7 @@ export async function handleHookEvent(payload, deps = {}) {
 			if (!inspect) return {};
 
 			const { sessionMode, windowMode } = resolveInspectModes(inspect, storePath, server);
-			const enriched = (await enrichFn(inspect)) ?? inspect;
 			const signature = computeStateSignature(inspect, sessionMode, windowMode);
-			const layoutSig = computeLayoutSignature(enriched);
 			const prev = loadConvSnapshot(snapshotPath);
 			const liveIdsArr = liveSessionIds
 				? [...liveSessionIds]
@@ -180,8 +248,56 @@ export async function handleHookEvent(payload, deps = {}) {
 
 			const turnStartSnapshot = { inspect, sessionMode, windowMode, liveSessionIds: liveIdsArr };
 
+			if (prev?.namingDone === true) {
+				saveConvSnapshot(snapshotPath, {
+					...prev,
+					signature,
+					inspect,
+					sessionMode,
+					windowMode,
+					liveSessionIds: liveIdsArr,
+					turnStartSnapshot,
+					namingDone: true,
+					updatedAt: Date.now(),
+				});
+				return {};
+			}
+
 			if (!prev || !prev.signature) {
 				const baseContext = await baseContextFn();
+				const existingConversationTitle = await readConvTitleFn(convId);
+				const bothRexLocked =
+					sessionMode === "manual-locked" &&
+					(windowMode === null || windowMode === "manual-locked");
+				const needsConvTitle = Boolean(renameScript && !existingConversationTitle);
+
+				if (bothRexLocked && !needsConvTitle) {
+					saveConvSnapshot(snapshotPath, {
+						signature,
+						layoutSig: null,
+						inspect,
+						sessionMode,
+						windowMode,
+						liveSessionIds: liveIdsArr,
+						turnStartSnapshot,
+						namingDone: true,
+						namingPromptTurns: 0,
+						rexRenamed: false,
+						convTitleRenamed: false,
+						needsConvTitle: false,
+						existingConversationTitle,
+						updatedAt: Date.now(),
+					});
+					const parts = [];
+					if (baseContext) parts.push(baseContext);
+					parts.push(buildCompletedNamingInstructions());
+					return {
+						injectSteps: [{ systemMessage: { systemMessage: parts.join("\n\n") } }],
+					};
+				}
+
+				const enriched = (await enrichFn(inspect)) ?? inspect;
+				const layoutSig = computeLayoutSignature(enriched);
 				saveConvSnapshot(snapshotPath, {
 					signature,
 					layoutSig,
@@ -190,17 +306,35 @@ export async function handleHookEvent(payload, deps = {}) {
 					windowMode,
 					liveSessionIds: liveIdsArr,
 					turnStartSnapshot,
+					namingDone: false,
+					namingPromptTurns: 0,
+					rexRenamed: false,
+					convTitleRenamed: false,
+					needsConvTitle,
+					existingConversationTitle,
 					updatedAt: Date.now(),
 				});
 				const parts = [];
 				if (baseContext) parts.push(baseContext);
-				parts.push(buildNamingInstructions(enriched, sessionMode, windowMode));
+				parts.push(
+					buildNamingInstructions(enriched, sessionMode, windowMode, {
+						renameConversationScript: renameScript,
+						existingConversationTitle,
+					}),
+				);
 				return {
 					injectSteps: [{ systemMessage: { systemMessage: parts.join("\n\n") } }],
 				};
 			}
 
+			const existingConversationTitle =
+				prev.existingConversationTitle || (await readConvTitleFn(convId));
+			const needsConvTitle = Boolean(renameScript && !existingConversationTitle);
+			const enriched = (await enrichFn(inspect)) ?? inspect;
+			const layoutSig = computeLayoutSignature(enriched);
+
 			saveConvSnapshot(snapshotPath, {
+				...prev,
 				signature,
 				layoutSig,
 				inspect,
@@ -208,6 +342,8 @@ export async function handleHookEvent(payload, deps = {}) {
 				windowMode,
 				liveSessionIds: liveIdsArr,
 				turnStartSnapshot,
+				needsConvTitle,
+				existingConversationTitle,
 				updatedAt: Date.now(),
 			});
 
@@ -219,7 +355,10 @@ export async function handleHookEvent(payload, deps = {}) {
 				injectSteps: [
 					{
 						systemMessage: {
-							systemMessage: buildNamingInstructions(enriched, sessionMode, windowMode),
+							systemMessage: buildNamingInstructions(enriched, sessionMode, windowMode, {
+								renameConversationScript: renameScript,
+								existingConversationTitle,
+							}),
 						},
 					},
 				],
@@ -258,13 +397,36 @@ export async function handleHookEvent(payload, deps = {}) {
 
 		case "PostToolUse": {
 			if (payload?.error) return {};
+			const toolName = payload?.toolCall?.name || "";
+			if (toolName === "call_mcp_tool" || toolName.startsWith("mcp_")) {
+				const mcpTool =
+					payload?.toolCall?.args?.ToolName || payload?.toolCall?.args?.toolName || "";
+				const isRexRename =
+					mcpTool === "rex_rename" ||
+					toolName === "rex_rename" ||
+					toolName.endsWith("_rex_rename");
+				if (isRexRename) {
+					const prev = loadConvSnapshot(snapshotPath);
+					if (prev) {
+						saveConvSnapshot(snapshotPath, {
+							...prev,
+							rexRenamed: true,
+							updatedAt: Date.now(),
+						});
+					}
+				}
+				return {};
+			}
+
 			const cmd = extractCommandLine(payload);
 			const checkSession = SESSION_RENAME_RE.test(cmd);
 			const checkWindow = WINDOW_RENAME_RE.test(cmd);
+			const isConvRenameCmd = CONV_RENAME_CMD_RE.test(cmd);
 			const createFlags = detectRexCreateCommand(cmd);
 			if (
 				!checkSession &&
 				!checkWindow &&
+				!isConvRenameCmd &&
 				!createFlags.sessionCreated &&
 				!createFlags.windowCreated
 			) {
@@ -274,6 +436,8 @@ export async function handleHookEvent(payload, deps = {}) {
 			const prev = loadConvSnapshot(snapshotPath);
 			let live = null;
 			let nextLiveSessionIds = Array.isArray(prev?.liveSessionIds) ? prev.liveSessionIds : null;
+			let rexRenamed = Boolean(prev?.rexRenamed);
+			const convTitleRenamed = Boolean(prev?.convTitleRenamed) || isConvRenameCmd;
 
 			if (checkSession || checkWindow) {
 				live = await inspectFn();
@@ -286,6 +450,7 @@ export async function handleHookEvent(payload, deps = {}) {
 						{ checkSession, checkWindow },
 						{ storePath, server },
 					);
+					rexRenamed = true;
 				}
 			}
 
@@ -357,19 +522,29 @@ export async function handleHookEvent(payload, deps = {}) {
 			if (live) {
 				const { sessionMode, windowMode } = resolveInspectModes(live, storePath, server);
 				saveConvSnapshot(snapshotPath, {
+					...prev,
 					signature: computeStateSignature(live, sessionMode, windowMode),
 					layoutSig: prev?.layoutSig ?? null,
 					inspect: live,
 					sessionMode,
 					windowMode,
 					liveSessionIds: nextLiveSessionIds,
+					rexRenamed,
+					convTitleRenamed,
 					turnStartSnapshot: prev?.turnStartSnapshot ?? null,
 					updatedAt: Date.now(),
 				});
-			} else if (prev && nextLiveSessionIds !== prev.liveSessionIds) {
+			} else if (
+				prev &&
+				(nextLiveSessionIds !== prev.liveSessionIds ||
+					rexRenamed !== Boolean(prev.rexRenamed) ||
+					convTitleRenamed !== Boolean(prev.convTitleRenamed))
+			) {
 				saveConvSnapshot(snapshotPath, {
 					...prev,
 					liveSessionIds: nextLiveSessionIds,
+					rexRenamed,
+					convTitleRenamed,
 					updatedAt: Date.now(),
 				});
 			}
@@ -416,12 +591,35 @@ export async function handleHookEvent(payload, deps = {}) {
 			}
 
 			const { sessionMode, windowMode } = resolveInspectModes(live, storePath, server);
+			let namingDone = Boolean(prev.namingDone);
+			let namingPromptTurns = prev.namingPromptTurns ?? 0;
+			if (!namingDone) {
+				namingPromptTurns += 1;
+				namingDone = shouldMarkNamingDone({
+					sessionMode,
+					windowMode,
+					sessionLabel: live.sessionLabel,
+					windowLabel: live.currentWindow?.label ?? "",
+					rexRenamed: Boolean(prev.rexRenamed),
+					convTitleRenamed: Boolean(prev.convTitleRenamed),
+					needsConvTitle:
+						prev.needsConvTitle ?? Boolean(renameScript && !prev.existingConversationTitle),
+					sessionChanged,
+					windowChanged,
+					lastUserInput: payload?.lastUserInput ?? "",
+					namingPromptTurns,
+				});
+			}
+
 			saveConvSnapshot(snapshotPath, {
+				...prev,
 				signature: computeStateSignature(live, sessionMode, windowMode),
 				layoutSig: prev?.layoutSig ?? null,
 				inspect: live,
 				sessionMode,
 				windowMode,
+				namingDone,
+				namingPromptTurns,
 				turnStartSnapshot: null,
 				updatedAt: Date.now(),
 			});

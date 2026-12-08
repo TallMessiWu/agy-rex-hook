@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
+	buildCompletedNamingInstructions,
 	buildNamingInstructions,
 	computeLayoutSignature,
 	computeStateSignature,
@@ -11,6 +12,7 @@ import {
 	detectRexCreateCommand,
 	enrichInspectWithBlockInfo,
 	extractCreatedIdsFromOutput,
+	isShortGreeting,
 	loadStore,
 	normalizeTerminalTitle,
 	parseSessionInspect,
@@ -18,12 +20,15 @@ import {
 	performProtectedRename,
 	probePane,
 	pruneStoreEntries,
+	readExistingConversationTitle,
 	registerAutoManagedCreatedTargets,
 	resolveTargetOwnership,
 	saveStore,
+	shouldMarkNamingDone,
 } from "./core.mjs";
 import { handleHookEvent } from "./hooks.mjs";
 import { handleRpcRequest } from "./mcp-server.mjs";
+import { renameConversation } from "./rename-conversation.mjs";
 
 const tempDirs = [];
 
@@ -729,5 +734,264 @@ describe("layout-aware PreInvocation", () => {
 		const changed = await handleHookEvent({ hookEventName: "PreInvocation", conversationId: "c-l" }, deps);
 		assert.equal(changed.injectSteps.length, 1);
 		assert.match(changed.injectSteps[0].systemMessage.systemMessage, /task B/);
+	});
+});
+
+describe("one-time naming & conversation title", () => {
+	it("normalizeTerminalTitle strips notification and warning prefixes", () => {
+		assert.equal(normalizeTerminalTitle("🔔 ✦ Agy Title"), "✦ Agy Title");
+		assert.equal(normalizeTerminalTitle("⚠️ ✦ Error Title"), "✦ Error Title");
+		assert.equal(normalizeTerminalTitle("⚠ ✦ Warn"), "✦ Warn");
+	});
+
+	it("isShortGreeting classifies greetings vs substantive tasks", () => {
+		assert.equal(isShortGreeting(""), true);
+		assert.equal(isShortGreeting("你好"), true);
+		assert.equal(isShortGreeting("hi!"), true);
+		assert.equal(isShortGreeting("Hello。"), true);
+		assert.equal(isShortGreeting("你好，帮我看下 PR"), false);
+		assert.equal(isShortGreeting("fix login bug"), false);
+	});
+
+	it("readExistingConversationTitle parses UTF-8 and escaped quotes", () => {
+		const dir = makeTempDir();
+		const annDir = path.join(dir, "annotations");
+		mkdirSync(annDir, { recursive: true });
+		writeFileSync(
+			path.join(annDir, "conv-1.pbtxt"),
+			'title:"台式机 \\"AI\\" 电费计算"  plan_execute:true\n',
+			"utf8",
+		);
+		assert.equal(readExistingConversationTitle("conv-1", dir), '台式机 "AI" 电费计算');
+		assert.equal(readExistingConversationTitle("missing", dir), null);
+		assert.equal(readExistingConversationTitle("", dir), null);
+	});
+
+	it("shouldMarkNamingDone handles greeting retry, locks, and completion", () => {
+		assert.equal(
+			shouldMarkNamingDone({
+				sessionMode: "auto-managed",
+				windowMode: "auto-managed",
+				sessionLabel: "Onboarding",
+				windowLabel: "Window 1234",
+				rexRenamed: false,
+				convTitleRenamed: false,
+				lastUserInput: "你好",
+				namingPromptTurns: 1,
+			}),
+			false,
+		);
+		assert.equal(
+			shouldMarkNamingDone({
+				sessionMode: "auto-managed",
+				windowMode: "auto-managed",
+				sessionLabel: "Onboarding",
+				windowLabel: "Window 1234",
+				rexRenamed: false,
+				convTitleRenamed: false,
+				lastUserInput: "你好",
+				namingPromptTurns: 2,
+			}),
+			true,
+		);
+		assert.equal(
+			shouldMarkNamingDone({
+				sessionMode: "auto-managed",
+				windowMode: "auto-managed",
+				sessionLabel: "Onboarding",
+				windowLabel: "Window 1234",
+				rexRenamed: true,
+				convTitleRenamed: false,
+				lastUserInput: "你好",
+				namingPromptTurns: 1,
+			}),
+			true,
+		);
+		assert.equal(
+			shouldMarkNamingDone({
+				sessionMode: "manual-locked",
+				windowMode: "manual-locked",
+				sessionLabel: "Custom",
+				windowLabel: "Tab",
+				rexRenamed: false,
+				convTitleRenamed: false,
+				needsConvTitle: false,
+				lastUserInput: "hi",
+				namingPromptTurns: 1,
+			}),
+			true,
+		);
+		assert.match(buildCompletedNamingInstructions(), /Automatic naming for this conversation is complete/);
+	});
+
+	it("renameConversation calls UpdateConversation and handles errors", async () => {
+		let captured = null;
+		const okRes = await renameConversation("  `agy命名与标题` ", {
+			env: {
+				ANTIGRAVITY_LS_ADDRESS: "localhost:5555",
+				ANTIGRAVITY_CSRF_TOKEN: "secret-tok",
+				ANTIGRAVITY_CONVERSATION_ID: "conv-abc",
+			},
+			fetch: async (url, init) => {
+				captured = { url, init };
+				return { ok: true, status: 200, text: async () => "{}" };
+			},
+		});
+		assert.equal(okRes.ok, true);
+		assert.equal(okRes.title, "agy命名与标题");
+		assert.equal(captured.url, "http://localhost:5555/product.v1.ConversationService/UpdateConversation");
+		assert.equal(captured.init.headers["x-antigravity-csrf-token"], "secret-tok");
+		assert.deepEqual(JSON.parse(captured.init.body), {
+			conversationId: "conv-abc",
+			annotations: { title: "agy命名与标题" },
+		});
+
+		const emptyRes = await renameConversation("   ", { env: {} });
+		assert.equal(emptyRes.ok, false);
+
+		const missingEnvRes = await renameConversation("hello", { env: {} });
+		assert.equal(missingEnvRes.ok, false);
+		assert.match(missingEnvRes.error, /Missing Antigravity environment variables/);
+
+		const httpErrRes = await renameConversation("hello", {
+			env: {
+				ANTIGRAVITY_LS_ADDRESS: "localhost:5555",
+				ANTIGRAVITY_CSRF_TOKEN: "secret-tok",
+				ANTIGRAVITY_CONVERSATION_ID: "conv-abc",
+			},
+			fetch: async () => ({ ok: false, status: 500, text: async () => "boom" }),
+		});
+		assert.equal(httpErrRes.ok, false);
+		assert.match(httpErrRes.error, /HTTP 500/);
+	});
+
+	it("hooks inject one-time naming once, then skip enrich and injection after rex_rename + Stop", async () => {
+		const dir = makeTempDir();
+		const storePath = path.join(dir, "labels.json");
+		let currentInspect = makeInspect({ sessionLabel: "Onboarding" });
+		let enrichCalls = 0;
+
+		const deps = {
+			isInRex: () => true,
+			storePath,
+			server: "local",
+			tmpDir: dir,
+			getBaseContext: async () => "ctx",
+			inspect: async () => currentInspect,
+			pruneClosedEntries: async () => 0,
+			readConvTitle: () => null,
+			renameConversationScript: "/plugin/src/rename-conversation.mjs",
+			enrichInspect: async (i) => {
+				enrichCalls += 1;
+				return i;
+			},
+		};
+
+		const start = await handleHookEvent({ hookEventName: "SessionStart", conversationId: "conv-1x" }, deps);
+		const startMsg = start.injectSteps[0].systemMessage.systemMessage;
+		assert.match(startMsg, /rename-conversation\.mjs/);
+		assert.match(startMsg, /One-time naming/);
+		assert.equal(enrichCalls, 1);
+
+		await handleHookEvent({ hookEventName: "PreInvocation", conversationId: "conv-1x" }, deps);
+		assert.equal(enrichCalls, 2);
+
+		await handleHookEvent(
+			{
+				hookEventName: "PostToolUse",
+				conversationId: "conv-1x",
+				toolCall: { name: "call_mcp_tool", args: { ToolName: "rex_rename" } },
+			},
+			deps,
+		);
+		await handleHookEvent(
+			{ hookEventName: "Stop", conversationId: "conv-1x", lastUserInput: "修个 bug" },
+			deps,
+		);
+
+		// Even when a new tab opens, PreInvocation returns {} and never calls enrichInspect again.
+		currentInspect = makeInspect({
+			sessionLabel: "Onboarding",
+			windows: [
+				currentInspect.currentWindow,
+				{ windowId: "window:w2", label: "OtherTab", blockIds: ["block:b2"], blockCount: 1 },
+			],
+		});
+		const callsBefore = enrichCalls;
+		const postDone = await handleHookEvent(
+			{ hookEventName: "PreInvocation", conversationId: "conv-1x" },
+			deps,
+		);
+		assert.deepEqual(postDone, {});
+		assert.equal(enrichCalls, callsBefore);
+	});
+
+	it("hooks retry after short greeting on turn 1 and complete after turn 2", async () => {
+		const dir = makeTempDir();
+		const storePath = path.join(dir, "labels.json");
+		const inspect = makeInspect({ sessionLabel: "Onboarding" });
+		let enrichCalls = 0;
+
+		const deps = {
+			isInRex: () => true,
+			storePath,
+			server: "local",
+			tmpDir: dir,
+			getBaseContext: async () => "ctx",
+			inspect: async () => inspect,
+			pruneClosedEntries: async () => 0,
+			readConvTitle: () => null,
+			enrichInspect: async (i) => {
+				enrichCalls += 1;
+				return i;
+			},
+		};
+
+		await handleHookEvent({ hookEventName: "SessionStart", conversationId: "conv-greet" }, deps);
+		await handleHookEvent({ hookEventName: "PreInvocation", conversationId: "conv-greet" }, deps);
+		await handleHookEvent(
+			{ hookEventName: "Stop", conversationId: "conv-greet", lastUserInput: "你好" },
+			deps,
+		);
+
+		// Turn 2: namingDone should still be false, so enrichInspect runs again
+		const callsBeforeT2 = enrichCalls;
+		await handleHookEvent({ hookEventName: "PreInvocation", conversationId: "conv-greet" }, deps);
+		assert.equal(enrichCalls, callsBeforeT2 + 1);
+
+		await handleHookEvent(
+			{ hookEventName: "Stop", conversationId: "conv-greet", lastUserInput: "帮我检查 PR" },
+			deps,
+		);
+
+		// Turn 3: namingDone is true (turns >= 2), so enrichInspect is skipped
+		const callsBeforeT3 = enrichCalls;
+		const t3 = await handleHookEvent(
+			{ hookEventName: "PreInvocation", conversationId: "conv-greet" },
+			deps,
+		);
+		assert.deepEqual(t3, {});
+		assert.equal(enrichCalls, callsBeforeT3);
+	});
+
+	it("SessionStart omits rename-conversation.mjs when conversation title already exists", async () => {
+		const dir = makeTempDir();
+		const storePath = path.join(dir, "labels.json");
+		const deps = {
+			isInRex: () => true,
+			storePath,
+			server: "local",
+			tmpDir: dir,
+			getBaseContext: async () => "ctx",
+			inspect: async () => makeInspect({ sessionLabel: "Onboarding" }),
+			pruneClosedEntries: async () => 0,
+			readConvTitle: () => "已有中文标题",
+			renameConversationScript: "/plugin/src/rename-conversation.mjs",
+		};
+
+		const start = await handleHookEvent({ hookEventName: "SessionStart", conversationId: "conv-has" }, deps);
+		const msg = start.injectSteps[0].systemMessage.systemMessage;
+		assert.doesNotMatch(msg, /rename-conversation\.mjs/);
+		assert.match(msg, /已有中文标题/);
 	});
 });
