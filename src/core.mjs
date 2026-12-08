@@ -202,12 +202,24 @@ export function readExistingConversationTitle(
 	}
 }
 
+/** Return true if either Rex session or current multi-pane tab is eligible for automatic naming. */
+export function needsRexAutoNaming(inspect, sessionMode, windowMode) {
+	const needsSession = sessionMode !== "manual-locked";
+	const needsWindow = Boolean(
+		inspect?.currentWindow &&
+			inspect.currentWindow.blockCount > 1 &&
+			windowMode !== "manual-locked",
+	);
+	return needsSession || needsWindow;
+}
+
 /** Decide at the end of a turn whether one-time naming is finished for this conversation. */
 export function shouldMarkNamingDone({
 	sessionMode,
 	windowMode,
 	sessionLabel = "",
 	windowLabel = "",
+	windowBlockCount = 2,
 	rexRenamed = false,
 	convTitleRenamed = false,
 	needsConvTitle = true,
@@ -216,9 +228,10 @@ export function shouldMarkNamingDone({
 	lastUserInput = "",
 	namingPromptTurns = 1,
 }) {
-	const bothRexLocked =
-		sessionMode === "manual-locked" && (windowMode === null || windowMode === "manual-locked");
-	if (bothRexLocked && (!needsConvTitle || convTitleRenamed)) {
+	const noRexTarget =
+		sessionMode === "manual-locked" &&
+		(windowMode === null || windowMode === "manual-locked" || windowBlockCount <= 1);
+	if (noRexTarget && (!needsConvTitle || convTitleRenamed)) {
 		return true;
 	}
 	if (rexRenamed || convTitleRenamed || sessionChanged || windowChanged) {
@@ -235,6 +248,7 @@ export function shouldMarkNamingDone({
 	const windowDone =
 		windowMode === null ||
 		windowMode === "manual-locked" ||
+		windowBlockCount <= 1 ||
 		!isBuiltinWindowPlaceholder(windowLabel);
 	return sessionDone && windowDone;
 }
@@ -972,19 +986,25 @@ export function buildNamingInstructions(inspect, sessionMode, windowMode, option
 
 	const bothLocked =
 		sessionMode === "manual-locked" && (windowMode === null || windowMode === "manual-locked");
+	const isMultiPaneTab = Boolean(currentWin && currentWin.blockCount > 1);
+	const noRexTarget = !needsRexAutoNaming(inspect, sessionMode, windowMode);
 	const needsConvTitle = Boolean(renameConversationScript && !existingConversationTitle);
 
-	if (bothLocked && !needsConvTitle) {
+	if (noRexTarget && !needsConvTitle) {
 		lines.push(
-			"- Both the Rex session and current tab are user-locked. Do NOT automatically rename either of them.",
+			bothLocked
+				? "- Both the Rex session and current tab are user-locked. Do NOT automatically rename either of them."
+				: "- The Rex session is user-locked and the current tab has only 1 pane, so do NOT automatically rename either of them (let Rex show the pane's own title).",
 			"- If the user explicitly asks in natural language to rename them, call the `rex_rename` MCP tool with `userRequested: true`. If they ask to unlock auto-naming, call `rex_lock` with `locked: false`.",
 		);
 		return lines.join("\n");
 	}
 
-	if (bothLocked && needsConvTitle) {
+	if (noRexTarget && needsConvTitle) {
 		lines.push(
-			"- Both the Rex session and current tab are user-locked. Do NOT automatically rename either of them.",
+			bothLocked
+				? "- Both the Rex session and current tab are user-locked. Do NOT automatically rename either of them."
+				: "- The Rex session is user-locked and the current tab has only 1 pane, so do NOT automatically rename either of them (let Rex show the pane's own title).",
 			`- One-time conversation / pane title: run \`node "${renameConversationScript}" "<concise title>"\` via \`run_command\` with \`BypassSandbox: true\` (the local Antigravity server port is outside the sandbox) once on the first request that identifies the work (skip pure greetings) to set this conversation's title in the user's language, so the pane header and \`/resume\` display a clean title while preserving the spinner & logo.`,
 			"- Language & style: match the user's language. Prefer the shortest clear label without padding or filler words, while allowing longer labels when specific identifiers or qualifiers are genuinely needed for clarity. For Chinese conversations, use a concise Chinese/mixed topic phrase (e.g. `PR检视`, `排查PDF乱码`, `PR44363检视`); for English conversations, use concise lowercase words joined by hyphens, typically 2-4 words (e.g. `pr-review`, `fix-login-redirect`). No quotes or trailing punctuation.",
 			"- If the user explicitly asks in natural language to rename the Rex session or tab, call `rex_rename` with `userRequested: true`. If they ask to unlock auto-naming, call `rex_lock` with `locked: false`.",
@@ -1019,7 +1039,7 @@ export function buildNamingInstructions(inspect, sessionMode, windowMode, option
 		lines.push(
 			"- Current tab is user-locked: do NOT pass `windowLabel` automatically (only with `userRequested: true` when explicitly asked).",
 		);
-	} else if (currentWin && windowMode === "inspect-first") {
+	} else if (currentWin && windowMode === "inspect-first" && isMultiPaneTab) {
 		lines.push(
 			"- Current tab is untracked: rename it if its label is a generic placeholder (e.g. `Window 264dc4ae`, `shell`, `Untitled`); if it already looks like a meaningful user-chosen name, do NOT overwrite it automatically.",
 		);
@@ -1037,13 +1057,15 @@ export function buildNamingInstructions(inspect, sessionMode, windowMode, option
 
 	if (currentWin && windowMode !== "manual-locked") {
 		lines.push(
-			"- Tab naming (`windowLabel`): the tab label names the group of panes in the current tab. With one pane, reflect this conversation's task. With several panes, synthesize one concise shared theme from all panes listed under the current tab (their titles/programs plus your own task); ignore idle shells and panes with no info.",
+			isMultiPaneTab
+				? "- Tab naming (`windowLabel`): this tab has multiple panes — synthesize one concise shared theme from all panes listed under the current tab (their titles/programs plus your own task); ignore idle shells and panes with no info."
+				: "- Tab naming (`windowLabel`): this tab has only 1 pane — do NOT pass `windowLabel` automatically (let Rex display the pane's own title). Only rename a tab when it has multiple panes or when the user explicitly asks (`userRequested: true`).",
 		);
 	}
 
 	if (sessionMode !== "manual-locked") {
 		lines.push(
-			"- Session naming (`sessionLabel`): the session label names the group of tabs. Derive it from every tab in the layout — use each tab's label, and for default-named tabs (e.g. `Window 1a2b3c4d`) use the pane titles under them; ignore tabs that are only idle shells. If only one tab has real work (including a single-tab session), the session label should match that tab's topic: pass `sessionLabel` in the same `rex_rename` call. With several working tabs, choose a concise shared theme (e.g. `PR44363检视` + `PR44364检视` → `PR检视`); if they are unrelated, use a short umbrella or join the two main topics (e.g. `Clash排查与agy`) instead of copying only the current tab's topic. Capture the stable topic, not transient execution/batch/dispatch modifiers (avoid filler like `批量`, `并行`, `多个`, `调度`, `处理`, `意见`).",
+			"- Session naming (`sessionLabel`): the session label names the group of tabs. Derive it from every tab in the layout — use each tab's label, and for default-named tabs (e.g. `Window 1a2b3c4d`) use the pane titles under them; ignore tabs that are only idle shells. If only one tab has real work (including a single-tab session), the session label should match that tab's topic: call `rex_rename` with `sessionLabel` (omit `windowLabel` when the tab has only 1 pane). With several working tabs, choose a concise shared theme (e.g. `PR44363检视` + `PR44364检视` → `PR检视`); if they are unrelated, use a short umbrella or join the two main topics (e.g. `Clash排查与agy`) instead of copying only the current tab's topic. Capture the stable topic, not transient execution/batch/dispatch modifiers (avoid filler like `批量`, `并行`, `多个`, `调度`, `处理`, `意见`).",
 		);
 	}
 

@@ -31,6 +31,7 @@ import {
 	isBuiltinWindowPlaceholder,
 	isInRex,
 	listLiveSessionIds,
+	needsRexAutoNaming,
 	pruneClosedEntries,
 	readExistingConversationTitle,
 	recordExternalShellRename,
@@ -168,12 +169,10 @@ export async function handleHookEvent(payload, deps = {}) {
 			await pruneFn(inspect, { storePath, server, execRex: deps.execRex }).catch(() => {});
 
 			const existingConversationTitle = await readConvTitleFn(convId);
-			const bothRexLocked =
-				sessionMode === "manual-locked" &&
-				(windowMode === null || windowMode === "manual-locked");
+			const noRexTarget = !needsRexAutoNaming(inspect, sessionMode, windowMode);
 			const needsConvTitle = Boolean(renameScript && !existingConversationTitle);
 
-			if (bothRexLocked && !needsConvTitle) {
+			if (noRexTarget && !needsConvTitle) {
 				const signature = computeStateSignature(inspect, sessionMode, windowMode);
 				saveConvSnapshot(snapshotPath, {
 					signature,
@@ -266,12 +265,10 @@ export async function handleHookEvent(payload, deps = {}) {
 			if (!prev || !prev.signature) {
 				const baseContext = await baseContextFn();
 				const existingConversationTitle = await readConvTitleFn(convId);
-				const bothRexLocked =
-					sessionMode === "manual-locked" &&
-					(windowMode === null || windowMode === "manual-locked");
+				const noRexTarget = !needsRexAutoNaming(inspect, sessionMode, windowMode);
 				const needsConvTitle = Boolean(renameScript && !existingConversationTitle);
 
-				if (bothRexLocked && !needsConvTitle) {
+				if (noRexTarget && !needsConvTitle) {
 					saveConvSnapshot(snapshotPath, {
 						signature,
 						layoutSig: null,
@@ -600,6 +597,7 @@ export async function handleHookEvent(payload, deps = {}) {
 					windowMode,
 					sessionLabel: live.sessionLabel,
 					windowLabel: live.currentWindow?.label ?? "",
+					windowBlockCount: live.currentWindow?.blockCount ?? 0,
 					rexRenamed: Boolean(prev.rexRenamed),
 					convTitleRenamed: Boolean(prev.convTitleRenamed),
 					needsConvTitle:

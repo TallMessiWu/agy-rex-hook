@@ -20,7 +20,7 @@
   - 跟随对话语言（简洁优先、按需可长：中文简短标签 / 英文小写短横线标签，避免无意义的“批量/并行/调度”等修饰词）。
 - **Session → Tab → Pane 全局布局感知**：
   - 命名提示里会列出当前 Session 下每个 Tab 及其所有 Pane（Rex block）的终端标题（如 pi 的会话标题），没有标题时退化为前台进程与目录（如 `idle shell (zsh, in Codes)`）；当前 Pane 不探测，只标注为 `this conversation (you)`。
-  - Tab 名综合其下所有 Pane 的内容命名；Session 名综合其下所有 Tab（默认名的 Tab 则看其 Pane 标题）命名；单 Tab 有实际工作时 Session 名跟随该 Tab 主题，改 Tab 时同一次 `rex_rename` 一并改 Session。
+  - 仅在多 Pane 分屏时综合其下所有 Pane 命名 Tab；单 Pane Tab 不自动改 Tab 名（直接让 Rex 显示该 Pane 自身的终端标题）。Session 名综合其下所有 Tab（默认名的 Tab 则看其 Pane 标题）命名；单 Tab 有实际工作时 Session 名跟随该 Tab 主题。
   - 仅在一次性命名完成前，布局（含 Pane 标题）变化时才会增量重新注入；完成后零探测、零注入。
 - **防绕过硬拦截 + 自动追踪 + 与 `pi-rex-hook` 共享状态**：
   - `PreToolUse` 会拦截绕过 MCP 直接通过 `run_command` 覆盖已锁定名称的 `rex session/window rename` 命令；`PostToolUse` / `Stop` 做兜底对账。

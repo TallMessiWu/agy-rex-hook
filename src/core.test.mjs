@@ -14,6 +14,7 @@ import {
 	extractCreatedIdsFromOutput,
 	isShortGreeting,
 	loadStore,
+	needsRexAutoNaming,
 	normalizeTerminalTitle,
 	parseSessionInspect,
 	performLockToggle,
@@ -262,7 +263,9 @@ describe("pane layout context", () => {
 		assert.match(text, /Tab `agy\u81ea\u52a8\u5316\u529f\u80fd` \(current tab\):\n {2}- this conversation \(you\)/);
 		assert.match(text, /Tab `Window b355c147` \(default name\):\n {2}- "\u03c0 - Clash TUN/);
 		assert.match(text, /idle shell \(zsh, in Codes\)/);
-		assert.match(text, /pass `sessionLabel` in the same/);
+		assert.match(text, /call `rex_rename` with `sessionLabel`/);
+		assert.match(text, /do NOT pass `windowLabel` automatically/);
+		assert.doesNotMatch(text, /Current tab is untracked/);
 		assert.doesNotMatch(text, /Other named tabs/);
 
 		const single = buildNamingInstructions(makeInspect(), "auto-managed", "auto-managed");
@@ -993,5 +996,64 @@ describe("one-time naming & conversation title", () => {
 		const msg = start.injectSteps[0].systemMessage.systemMessage;
 		assert.doesNotMatch(msg, /rename-conversation\.mjs/);
 		assert.match(msg, /已有中文标题/);
+	});
+
+	it("skips auto-renaming 1-pane tabs and marks namingDone immediately when session locked + 1-pane + titled", async () => {
+		const singleInspect = makeInspect();
+		assert.equal(needsRexAutoNaming(singleInspect, "manual-locked", "auto-managed"), false);
+		assert.equal(needsRexAutoNaming(singleInspect, "auto-managed", "auto-managed"), true);
+
+		const multiPaneWin = {
+			windowId: "window:w1",
+			label: "Window 1",
+			blockIds: ["block:b1", "block:b2"],
+			blockCount: 2,
+		};
+		const multiInspect = makeInspect({ windows: [multiPaneWin], currentWindow: multiPaneWin });
+		assert.equal(needsRexAutoNaming(multiInspect, "manual-locked", "auto-managed"), true);
+		const multiText = buildNamingInstructions(multiInspect, "auto-managed", "auto-managed");
+		assert.match(multiText, /this tab has multiple panes — synthesize/);
+
+		assert.equal(
+			shouldMarkNamingDone({
+				sessionMode: "manual-locked",
+				windowMode: "auto-managed",
+				sessionLabel: "Custom",
+				windowLabel: "Window 1234",
+				windowBlockCount: 1,
+				needsConvTitle: false,
+				lastUserInput: "你好",
+				namingPromptTurns: 1,
+			}),
+			true,
+		);
+
+		const dir = makeTempDir();
+		const storePath = path.join(dir, "labels.json");
+		let enrichCalls = 0;
+		const deps = {
+			isInRex: () => true,
+			storePath,
+			server: "local",
+			tmpDir: dir,
+			getBaseContext: async () => "ctx",
+			inspect: async () => makeInspect({ sessionLabel: "CustomLocked" }),
+			pruneClosedEntries: async () => 0,
+			readConvTitle: () => "已有标题",
+			enrichInspect: async (i) => {
+				enrichCalls += 1;
+				return i;
+			},
+		};
+		saveStore(
+			{ "session:s1": { kind: "session", locked: true, server: "local", updatedAt: Date.now() } },
+			storePath,
+		);
+		const start = await handleHookEvent({ hookEventName: "SessionStart", conversationId: "conv-1p-locked" }, deps);
+		assert.equal(enrichCalls, 0);
+		assert.match(start.injectSteps[0].systemMessage.systemMessage, /Automatic naming for this conversation is complete/);
+		const pre = await handleHookEvent({ hookEventName: "PreInvocation", conversationId: "conv-1p-locked" }, deps);
+		assert.deepEqual(pre, {});
+		assert.equal(enrichCalls, 0);
 	});
 });
