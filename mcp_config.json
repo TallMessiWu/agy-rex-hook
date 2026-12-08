@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "rex": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/src/mcp-server.mjs"
+      ]
+    }
+  }
+}

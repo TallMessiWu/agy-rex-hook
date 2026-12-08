@@ -1,0 +1,449 @@
+#!/usr/bin/env node
+/**
+ * Antigravity CLI lifecycle hook handler for agy-rex-hook.
+ *
+ * Handles:
+ * - SessionStart: injects Rex context + two-level naming policy and prunes closed records.
+ * - PreInvocation: syncs live Rex state, detects external manual renames/tab changes, and
+ *   injects delta updates only when policy-relevant state changes (preserving Prompt Cache).
+ * - PreToolUse (run_command): blocks shell `rex session/window rename` on user-locked targets.
+ * - PostToolUse (run_command): reconciles direct shell `rex session/window rename` calls.
+ * - Stop: fallback reconciliation at end of turn.
+ */
+
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import {
+	buildNamingInstructions,
+	computeStateSignature,
+	detectRexCreateCommand,
+	extractCreatedIdsFromOutput,
+	extractTargetSessionFromCommand,
+	getRexBaseContext,
+	inspectRexSession,
+	inspectRexState,
+	isBuiltinPlaceholder,
+	isBuiltinWindowPlaceholder,
+	isInRex,
+	listLiveSessionIds,
+	pruneClosedEntries,
+	recordExternalShellRename,
+	registerAutoManagedCreatedTargets,
+	resolveInspectModes,
+} from "./core.mjs";
+
+const SESSION_RENAME_RE = /\brex\b[\s\S]*\bsession\s+rename\b/;
+const WINDOW_RENAME_RE = /\brex\b[\s\S]*\bwindow\s+rename\b/;
+
+export function getConvSnapshotPath(conversationId, tmpDir = os.tmpdir()) {
+	const safeId = (conversationId || "default").replace(/[^a-zA-Z0-9_-]/g, "_");
+	return path.join(tmpDir, `agy-rex-hook-conv-${safeId}.json`);
+}
+
+function loadConvSnapshot(snapshotPath) {
+	try {
+		const raw = readFileSync(snapshotPath, "utf8");
+		const parsed = JSON.parse(raw);
+		return parsed && typeof parsed === "object" ? parsed : null;
+	} catch {
+		return null;
+	}
+}
+
+function saveConvSnapshot(snapshotPath, data) {
+	try {
+		mkdirSync(path.dirname(snapshotPath), { recursive: true });
+		const tmpPath = `${snapshotPath}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+		writeFileSync(tmpPath, `${JSON.stringify(data)}\n`, "utf8");
+		renameSync(tmpPath, snapshotPath);
+	} catch {
+		// Non-fatal
+	}
+}
+
+function extractCommandLine(payload) {
+	const args = payload?.toolCall?.args;
+	if (!args || typeof args !== "object") return "";
+	if (typeof args.CommandLine === "string") return args.CommandLine;
+	if (typeof args.command === "string") return args.command;
+	return "";
+}
+
+function extractToolOutputText(payload) {
+	const candidates = [payload?.toolResult, payload?.toolResponse, payload?.output, payload?.result];
+	const parts = [];
+	for (const c of candidates) {
+		if (!c) continue;
+		if (typeof c === "string") {
+			parts.push(c);
+			continue;
+		}
+		if (typeof c === "object") {
+			if (typeof c.output === "string") parts.push(c.output);
+			if (typeof c.stdout === "string") parts.push(c.stdout);
+			if (typeof c.text === "string") parts.push(c.text);
+			if (Array.isArray(c.content)) {
+				for (const item of c.content) {
+					if (item && typeof item === "object" && typeof item.text === "string") {
+						parts.push(item.text);
+					}
+				}
+			}
+		}
+	}
+	return parts.join("\n");
+}
+
+export async function handleHookEvent(payload, deps = {}) {
+	const eventName = payload?.hookEventName || "";
+	const inRex = deps.isInRex ? deps.isInRex() : isInRex();
+
+	if (!inRex) {
+		return eventName === "PreToolUse" ? { decision: "allow" } : {};
+	}
+
+	const inspectFn = deps.inspect ?? (() => inspectRexState(deps.execRex));
+	const inspectSessionFn =
+		deps.inspectSession ??
+		(deps.inspect && !deps.execRex
+			? async () => null
+			: (sid) => inspectRexSession(sid, deps.execRex));
+	const listSessionsFn =
+		deps.listLiveSessionIds ??
+		(deps.inspect && !deps.execRex
+			? async () => null
+			: () => listLiveSessionIds(deps.execRex));
+	const baseContextFn = deps.getBaseContext ?? getRexBaseContext;
+	const pruneFn = deps.pruneClosedEntries ?? pruneClosedEntries;
+	const storePath = deps.storePath;
+	const server = deps.server;
+	const tmpDir = deps.tmpDir ?? os.tmpdir();
+	const convId = payload?.conversationId || "default";
+	const snapshotPath = getConvSnapshotPath(convId, tmpDir);
+
+	switch (eventName) {
+		case "SessionStart": {
+			const [baseContext, inspect, liveSessionIds] = await Promise.all([
+				baseContextFn(),
+				inspectFn(),
+				listSessionsFn(),
+			]);
+			if (!baseContext || !inspect) return {};
+
+			const { sessionMode, windowMode } = resolveInspectModes(inspect, storePath, server);
+			await pruneFn(inspect, { storePath, server, execRex: deps.execRex }).catch(() => {});
+
+			const signature = computeStateSignature(inspect, sessionMode, windowMode);
+			saveConvSnapshot(snapshotPath, {
+				signature,
+				inspect,
+				sessionMode,
+				windowMode,
+				liveSessionIds: liveSessionIds ? [...liveSessionIds] : null,
+				turnStartSnapshot: null,
+				updatedAt: Date.now(),
+			});
+
+			const text = [baseContext, buildNamingInstructions(inspect, sessionMode, windowMode)].join(
+				"\n\n",
+			);
+			return {
+				injectSteps: [{ systemMessage: { systemMessage: text } }],
+			};
+		}
+
+		case "PreInvocation": {
+			const [inspect, liveSessionIds] = await Promise.all([inspectFn(), listSessionsFn()]);
+			if (!inspect) return {};
+
+			const { sessionMode, windowMode } = resolveInspectModes(inspect, storePath, server);
+			const signature = computeStateSignature(inspect, sessionMode, windowMode);
+			const prev = loadConvSnapshot(snapshotPath);
+			const liveIdsArr = liveSessionIds
+				? [...liveSessionIds]
+				: Array.isArray(prev?.liveSessionIds)
+					? prev.liveSessionIds
+					: null;
+
+			const turnStartSnapshot = { inspect, sessionMode, windowMode, liveSessionIds: liveIdsArr };
+
+			if (!prev || !prev.signature) {
+				const baseContext = await baseContextFn();
+				saveConvSnapshot(snapshotPath, {
+					signature,
+					inspect,
+					sessionMode,
+					windowMode,
+					liveSessionIds: liveIdsArr,
+					turnStartSnapshot,
+					updatedAt: Date.now(),
+				});
+				const parts = [];
+				if (baseContext) parts.push(baseContext);
+				parts.push(buildNamingInstructions(inspect, sessionMode, windowMode));
+				return {
+					injectSteps: [{ systemMessage: { systemMessage: parts.join("\n\n") } }],
+				};
+			}
+
+			saveConvSnapshot(snapshotPath, {
+				signature,
+				inspect,
+				sessionMode,
+				windowMode,
+				liveSessionIds: liveIdsArr,
+				turnStartSnapshot,
+				updatedAt: Date.now(),
+			});
+
+			if (prev.signature === signature) {
+				return {};
+			}
+
+			return {
+				injectSteps: [
+					{
+						systemMessage: {
+							systemMessage: buildNamingInstructions(inspect, sessionMode, windowMode),
+						},
+					},
+				],
+			};
+		}
+
+		case "PreToolUse": {
+			const cmd = extractCommandLine(payload);
+			const checkSession = SESSION_RENAME_RE.test(cmd);
+			const checkWindow = WINDOW_RENAME_RE.test(cmd);
+			if (!checkSession && !checkWindow) {
+				return { decision: "allow" };
+			}
+
+			const inspect = await inspectFn();
+			if (!inspect) return { decision: "allow" };
+
+			const { sessionMode, windowMode } = resolveInspectModes(inspect, storePath, server);
+			const blockedTargets = [];
+			if (checkSession && sessionMode === "manual-locked") {
+				blockedTargets.push(`session \`${inspect.sessionLabel}\``);
+			}
+			if (checkWindow && windowMode === "manual-locked") {
+				blockedTargets.push(`tab \`${inspect.currentWindow?.label ?? ""}\``);
+			}
+
+			if (blockedTargets.length > 0) {
+				return {
+					decision: "deny",
+					reason: `Blocked shell rename: ${blockedTargets.join(" and ")} is user-locked. Call the \`rex_rename\` MCP tool with \`userRequested: true\` only if the user explicitly asked to rename it.`,
+				};
+			}
+
+			return { decision: "allow" };
+		}
+
+		case "PostToolUse": {
+			if (payload?.error) return {};
+			const cmd = extractCommandLine(payload);
+			const checkSession = SESSION_RENAME_RE.test(cmd);
+			const checkWindow = WINDOW_RENAME_RE.test(cmd);
+			const createFlags = detectRexCreateCommand(cmd);
+			if (
+				!checkSession &&
+				!checkWindow &&
+				!createFlags.sessionCreated &&
+				!createFlags.windowCreated
+			) {
+				return {};
+			}
+
+			const prev = loadConvSnapshot(snapshotPath);
+			let live = null;
+			let nextLiveSessionIds = Array.isArray(prev?.liveSessionIds) ? prev.liveSessionIds : null;
+
+			if (checkSession || checkWindow) {
+				live = await inspectFn();
+				if (live) {
+					recordExternalShellRename(
+						live,
+						prev?.inspect ?? null,
+						prev?.sessionMode ?? null,
+						prev?.windowMode ?? null,
+						{ checkSession, checkWindow },
+						{ storePath, server },
+					);
+				}
+			}
+
+			if (createFlags.sessionCreated || createFlags.windowCreated) {
+				const outputIds = extractCreatedIdsFromOutput(extractToolOutputText(payload));
+				const createdSessionIds = new Set();
+				const createdWindows = [];
+
+				if (createFlags.sessionCreated) {
+					for (const sid of outputIds.sessionIds) {
+						createdSessionIds.add(sid);
+					}
+					const liveIds = await listSessionsFn();
+					if (liveIds) {
+						const prevSet = new Set(Array.isArray(prev?.liveSessionIds) ? prev.liveSessionIds : []);
+						if (Array.isArray(prev?.liveSessionIds)) {
+							for (const sid of liveIds) {
+								if (!prevSet.has(sid)) {
+									createdSessionIds.add(sid);
+								}
+							}
+						}
+						nextLiveSessionIds = [...liveIds];
+					}
+				}
+
+				if (createFlags.windowCreated) {
+					if (!live) live = await inspectFn();
+					if (live) {
+						const prevWinIds = new Set((prev?.inspect?.windows ?? []).map((w) => w.windowId));
+						for (const win of live.windows) {
+							if (!prevWinIds.has(win.windowId)) {
+								createdWindows.push({
+									windowId: win.windowId,
+									sessionId: live.sessionId,
+									label: win.label,
+								});
+							}
+						}
+					}
+
+					const targetSid = extractTargetSessionFromCommand(cmd);
+					const currentSid = live?.sessionId ?? prev?.inspect?.sessionId;
+					if (targetSid && targetSid !== currentSid && !createdSessionIds.has(targetSid)) {
+						const targetInspect = await inspectSessionFn(targetSid);
+						if (targetInspect) {
+							const outputWinSet = new Set(outputIds.windowIds);
+							for (const win of targetInspect.windows) {
+								if (outputWinSet.size === 0 || outputWinSet.has(win.windowId)) {
+									createdWindows.push({
+										windowId: win.windowId,
+										sessionId: targetSid,
+										label: win.label,
+									});
+								}
+							}
+						}
+					}
+				}
+
+				if (createdSessionIds.size > 0 || createdWindows.length > 0) {
+					await registerAutoManagedCreatedTargets(
+						{ createdSessionIds, createdWindows },
+						{ inspectSession: inspectSessionFn, execRex: deps.execRex, storePath, server },
+					);
+				}
+			}
+
+			if (live) {
+				const { sessionMode, windowMode } = resolveInspectModes(live, storePath, server);
+				saveConvSnapshot(snapshotPath, {
+					signature: computeStateSignature(live, sessionMode, windowMode),
+					inspect: live,
+					sessionMode,
+					windowMode,
+					liveSessionIds: nextLiveSessionIds,
+					turnStartSnapshot: prev?.turnStartSnapshot ?? null,
+					updatedAt: Date.now(),
+				});
+			} else if (prev && nextLiveSessionIds !== prev.liveSessionIds) {
+				saveConvSnapshot(snapshotPath, {
+					...prev,
+					liveSessionIds: nextLiveSessionIds,
+					updatedAt: Date.now(),
+				});
+			}
+			return {};
+		}
+
+		case "Stop": {
+			const prev = loadConvSnapshot(snapshotPath);
+			if (!prev?.turnStartSnapshot) return {};
+
+			const snapshot = prev.turnStartSnapshot;
+			const live = await inspectFn();
+			if (!live) {
+				saveConvSnapshot(snapshotPath, { ...prev, turnStartSnapshot: null, updatedAt: Date.now() });
+				return {};
+			}
+
+			const sessionChanged =
+				Boolean(live.sessionLabel) && live.sessionLabel !== snapshot.inspect.sessionLabel;
+			const windowChanged =
+				Boolean(live.currentWindow?.label) &&
+				live.currentWindow?.label !== snapshot.inspect.currentWindow?.label;
+
+			// Only auto-record in Stop fallback if the label started from a built-in placeholder
+			// (avoid mistakenly marking a user's mid-turn manual rename as autoLabel).
+			const shouldRecordSession =
+				sessionChanged &&
+				snapshot.sessionMode !== "manual-locked" &&
+				isBuiltinPlaceholder(snapshot.inspect.sessionLabel);
+			const shouldRecordWindow =
+				windowChanged &&
+				snapshot.windowMode !== "manual-locked" &&
+				isBuiltinWindowPlaceholder(snapshot.inspect.currentWindow?.label ?? "");
+
+			if (shouldRecordSession || shouldRecordWindow) {
+				recordExternalShellRename(
+					live,
+					snapshot.inspect,
+					snapshot.sessionMode,
+					snapshot.windowMode,
+					{ checkSession: shouldRecordSession, checkWindow: shouldRecordWindow },
+					{ storePath, server },
+				);
+			}
+
+			const { sessionMode, windowMode } = resolveInspectModes(live, storePath, server);
+			saveConvSnapshot(snapshotPath, {
+				signature: computeStateSignature(live, sessionMode, windowMode),
+				inspect: live,
+				sessionMode,
+				windowMode,
+				turnStartSnapshot: null,
+				updatedAt: Date.now(),
+			});
+			return {};
+		}
+
+		default:
+			return {};
+	}
+}
+
+async function readStdin() {
+	let data = "";
+	for await (const chunk of process.stdin) {
+		data += chunk;
+	}
+	return data;
+}
+
+async function main() {
+	const raw = await readStdin();
+	let payload = {};
+	try {
+		payload = raw.trim() ? JSON.parse(raw) : {};
+	} catch {
+		payload = {};
+	}
+
+	try {
+		const result = await handleHookEvent(payload);
+		process.stdout.write(`${JSON.stringify(result ?? {})}\n`);
+	} catch {
+		const fallback = payload?.hookEventName === "PreToolUse" ? { decision: "allow" } : {};
+		process.stdout.write(`${JSON.stringify(fallback)}\n`);
+	}
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+	void main();
+}

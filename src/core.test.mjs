@@ -1,0 +1,491 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, it } from "node:test";
+import {
+	buildNamingInstructions,
+	computeStateSignature,
+	detectRexCreateCommand,
+	extractCreatedIdsFromOutput,
+	loadStore,
+	parseSessionInspect,
+	performLockToggle,
+	performProtectedRename,
+	pruneStoreEntries,
+	registerAutoManagedCreatedTargets,
+	resolveTargetOwnership,
+	saveStore,
+} from "./core.mjs";
+import { handleHookEvent } from "./hooks.mjs";
+import { handleRpcRequest } from "./mcp-server.mjs";
+
+const tempDirs = [];
+
+function makeTempDir() {
+	const dir = mkdtempSync(path.join(os.tmpdir(), "agy-rex-hook-test-"));
+	tempDirs.push(dir);
+	return dir;
+}
+
+afterEach(() => {
+	while (tempDirs.length > 0) {
+		rmSync(tempDirs.pop(), { recursive: true, force: true });
+	}
+});
+
+function makeInspect(overrides = {}) {
+	const currentWindow = overrides.currentWindow ?? {
+		windowId: "window:w1",
+		label: "Window 264dc4ae",
+		blockIds: ["block:b1"],
+		blockCount: 1,
+	};
+	const windows = overrides.windows ?? [currentWindow];
+	return {
+		sessionId: overrides.sessionId ?? "session:s1",
+		sessionLabel: overrides.sessionLabel ?? "floral-ember",
+		windows,
+		currentWindow,
+	};
+}
+
+describe("parseSessionInspect", () => {
+	it("extracts session, windows, and matches current window by blockId", () => {
+		const raw = JSON.stringify({
+			session_id: "session:s1",
+			label: "my-session",
+			active_window_id: "window:w1",
+			windows: [
+				{
+					window_id: "window:w1",
+					label: "Tab 1",
+					layers: [{ blocks: [{ block_id: "block:b1" }] }],
+				},
+				{
+					window_id: "window:w2",
+					label: "PR44363检视",
+					layers: [{ blocks: [{ block_id: "block:b2" }, { block_id: "block:b3" }] }],
+				},
+			],
+		});
+		const parsed = parseSessionInspect(raw, "block:b3");
+		assert.equal(parsed.sessionId, "session:s1");
+		assert.equal(parsed.sessionLabel, "my-session");
+		assert.equal(parsed.windows.length, 2);
+		assert.equal(parsed.currentWindow.windowId, "window:w2");
+		assert.equal(parsed.currentWindow.blockCount, 2);
+	});
+});
+
+describe("ownership state machine & protected rename", () => {
+	it("auto-locks when an auto-managed label is externally changed", () => {
+		const dir = makeTempDir();
+		const storePath = path.join(dir, "labels.json");
+		saveStore(
+			{
+				"session:s1": {
+					kind: "session",
+					autoLabel: "排查PDF乱码",
+					locked: false,
+					server: "local",
+					updatedAt: Date.now(),
+				},
+			},
+			storePath,
+		);
+
+		assert.equal(
+			resolveTargetOwnership(
+				{ id: "session:s1", label: "排查PDF乱码", kind: "session" },
+				storePath,
+				"local",
+			),
+			"auto-managed",
+		);
+		assert.equal(
+			resolveTargetOwnership(
+				{ id: "session:s1", label: "手动固定名", kind: "session" },
+				storePath,
+				"local",
+			),
+			"manual-locked",
+		);
+		assert.equal(loadStore(storePath)["session:s1"].locked, true);
+	});
+
+	it("blocks auto-rename on locked targets but allows userRequested natural-language rename", async () => {
+		const dir = makeTempDir();
+		const storePath = path.join(dir, "labels.json");
+		saveStore(
+			{
+				"session:s1": {
+					kind: "session",
+					locked: true,
+					server: "local",
+					updatedAt: Date.now(),
+				},
+			},
+			storePath,
+		);
+
+		const calls = [];
+		const deps = {
+			storePath,
+			server: "local",
+			inspect: async () => makeInspect({ sessionLabel: "固定项目" }),
+			execRex: async (args) => {
+				calls.push(args);
+				return "";
+			},
+		};
+
+		// Auto rename should skip locked session but still rename unlocked tab
+		const autoRes = await performProtectedRename(
+			{ sessionLabel: "新会话名", windowLabel: "PR44363检视" },
+			deps,
+		);
+		assert.equal(autoRes.ok, true);
+		assert.equal(autoRes.sessionSkippedLocked, true);
+		assert.equal(autoRes.windowRenamed, true);
+		assert.deepEqual(calls, [["window", "rename", "window:w1", "PR44363检视"]]);
+
+		// Explicit userRequested rename should succeed and remain locked
+		const userRes = await performProtectedRename(
+			{ sessionLabel: "支付重构", userRequested: true },
+			deps,
+		);
+		assert.equal(userRes.ok, true);
+		assert.equal(userRes.sessionRenamed, true);
+		assert.deepEqual(calls[1], ["session", "rename", "session:s1", "支付重构"]);
+		assert.equal(loadStore(storePath)["session:s1"].locked, true);
+	});
+
+	it("locks userRequested rename on an auto-managed target and allows unlocking via performLockToggle", async () => {
+		const dir = makeTempDir();
+		const storePath = path.join(dir, "labels.json");
+		let liveLabel = "自动名";
+
+		const deps = {
+			storePath,
+			server: "local",
+			inspect: async () => makeInspect({ sessionLabel: liveLabel }),
+			execRex: async (args) => {
+				if (args[0] === "session" && args[1] === "rename") liveLabel = args[3];
+				return "";
+			},
+		};
+
+		await performProtectedRename({ sessionLabel: "用户指定名", userRequested: true }, deps);
+		assert.equal(loadStore(storePath)["session:s1"].locked, true);
+
+		await performLockToggle({ scope: "session", locked: false }, deps);
+		assert.equal(loadStore(storePath)["session:s1"].locked, false);
+		assert.equal(loadStore(storePath)["session:s1"].autoLabel, "用户指定名");
+	});
+});
+
+describe("MCP server RPC", () => {
+	it("returns empty tools list outside Rex and 3 tools inside Rex", async () => {
+		const outRes = await handleRpcRequest(
+			{ jsonrpc: "2.0", id: 1, method: "tools/list" },
+			{ isInRex: () => false },
+		);
+		assert.deepEqual(outRes.result.tools, []);
+
+		const inRes = await handleRpcRequest(
+			{ jsonrpc: "2.0", id: 2, method: "tools/list" },
+			{ isInRex: () => true },
+		);
+		assert.deepEqual(
+			inRes.result.tools.map((t) => t.name),
+			["rex_rename", "rex_status", "rex_lock"],
+		);
+	});
+
+	it("executes rex_status and rex_rename via tools/call", async () => {
+		const dir = makeTempDir();
+		const storePath = path.join(dir, "labels.json");
+		const deps = {
+			isInRex: () => true,
+			storePath,
+			server: "local",
+			inspect: async () => makeInspect({ sessionLabel: "floral-ember" }),
+			execRex: async () => "",
+		};
+
+		const statusRes = await handleRpcRequest(
+			{ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "rex_status", arguments: {} } },
+			deps,
+		);
+		assert.match(statusRes.result.content[0].text, /floral-ember/);
+
+		const renameRes = await handleRpcRequest(
+			{
+				jsonrpc: "2.0",
+				id: 4,
+				method: "tools/call",
+				params: {
+					name: "rex_rename",
+					arguments: { sessionLabel: "排查构建", windowLabel: "日志检查" },
+				},
+			},
+			deps,
+		);
+		assert.equal(renameRes.result.isError, false);
+		assert.match(renameRes.result.content[0].text, /排查构建/);
+		assert.match(renameRes.result.content[0].text, /日志检查/);
+	});
+});
+
+describe("Antigravity lifecycle hooks", () => {
+	it("injects on SessionStart, skips unchanged PreInvocation, and injects delta on state change", async () => {
+		const dir = makeTempDir();
+		const storePath = path.join(dir, "labels.json");
+		let currentInspect = makeInspect({ sessionLabel: "Onboarding" });
+
+		const deps = {
+			isInRex: () => true,
+			storePath,
+			server: "local",
+			tmpDir: dir,
+			getBaseContext: async () => "You're running in a Rex terminal.",
+			inspect: async () => currentInspect,
+			pruneClosedEntries: async () => 0,
+		};
+
+		const startOut = await handleHookEvent(
+			{ hookEventName: "SessionStart", conversationId: "conv-1" },
+			deps,
+		);
+		assert.equal(startOut.injectSteps.length, 1);
+		assert.match(startOut.injectSteps[0].systemMessage.systemMessage, /Rex Session & Tab Naming Policy/);
+
+		// Unchanged state on PreInvocation -> empty output (preserves Prompt Cache)
+		const pre1 = await handleHookEvent(
+			{ hookEventName: "PreInvocation", conversationId: "conv-1" },
+			deps,
+		);
+		assert.deepEqual(pre1, {});
+
+		// New sibling tab opens -> signature changes -> delta injected
+		currentInspect = makeInspect({
+			sessionLabel: "Onboarding",
+			windows: [
+				currentInspect.currentWindow,
+				{ windowId: "window:w2", label: "PR44364检视", blockIds: ["block:b2"], blockCount: 1 },
+			],
+		});
+		const pre2 = await handleHookEvent(
+			{ hookEventName: "PreInvocation", conversationId: "conv-1" },
+			deps,
+		);
+		assert.equal(pre2.injectSteps.length, 1);
+		assert.match(pre2.injectSteps[0].systemMessage.systemMessage, /PR44364检视/);
+	});
+
+	it("PreToolUse denies shell rename on locked session and allows unrelated commands", async () => {
+		const dir = makeTempDir();
+		const storePath = path.join(dir, "labels.json");
+		saveStore(
+			{
+				"session:s1": { kind: "session", locked: true, server: "local", updatedAt: Date.now() },
+			},
+			storePath,
+		);
+		const deps = {
+			isInRex: () => true,
+			storePath,
+			server: "local",
+			tmpDir: dir,
+			inspect: async () => makeInspect({ sessionLabel: "锁定项目" }),
+		};
+
+		const unrelated = await handleHookEvent(
+			{
+				hookEventName: "PreToolUse",
+				toolCall: { name: "run_command", args: { CommandLine: "git status" } },
+			},
+			deps,
+		);
+		assert.equal(unrelated.decision, "allow");
+
+		const blocked = await handleHookEvent(
+			{
+				hookEventName: "PreToolUse",
+				toolCall: { name: "run_command", args: { CommandLine: "rex session rename 覆盖" } },
+			},
+			deps,
+		);
+		assert.equal(blocked.decision, "deny");
+		assert.match(blocked.reason, /user-locked/);
+	});
+
+	it("PostToolUse auto-registers newly created sessions and tabs from rex new / rex window new", async () => {
+		const dir = makeTempDir();
+		const storePath = path.join(dir, "labels.json");
+		const curSid = "session:01a2536f-feba-702a-813c-d45eb9541473";
+		const curWid = "window:01a25370-55d7-7d13-b080-de8236b4bb90";
+		const newSid = "session:01a253a0-5d4c-7e4c-b9ca-5a127788f063";
+		const newSessionWid = "window:01a253a0-5d58-73bd-8fcd-a6c20144e7f9";
+		const newSiblingWid = "window:01a253a0-9999-73bd-8fcd-a6c20144e7f9";
+
+		let liveSessionIds = new Set([curSid]);
+		let currentInspect = makeInspect({
+			sessionId: curSid,
+			sessionLabel: "PR检视意见",
+			currentWindow: { windowId: curWid, label: "PR44364检视", blockIds: ["block:b1"], blockCount: 1 },
+		});
+
+		const deps = {
+			isInRex: () => true,
+			storePath,
+			server: "local",
+			tmpDir: dir,
+			getBaseContext: async () => "You're running in a Rex terminal.",
+			inspect: async () => currentInspect,
+			listLiveSessionIds: async () => new Set(liveSessionIds),
+			inspectSession: async (sid) => {
+				if (sid === newSid) {
+					return {
+						sessionId: newSid,
+						sessionLabel: "文档中文化",
+						windows: [
+							{ windowId: newSessionWid, label: "文档中文化", blockIds: ["block:b2"], blockCount: 1 },
+						],
+						currentWindow: null,
+					};
+				}
+				return null;
+			},
+			pruneClosedEntries: async () => 0,
+		};
+
+		// Seed turn snapshot via PreInvocation
+		await handleHookEvent({ hookEventName: "PreInvocation", conversationId: "conv-create" }, deps);
+
+		// 1) Agent runs `rex new` (even without stdout JSON, diff against liveSessionIds detects newSid)
+		liveSessionIds = new Set([curSid, newSid]);
+		await handleHookEvent(
+			{
+				hookEventName: "PostToolUse",
+				conversationId: "conv-create",
+				toolCall: {
+					name: "run_command",
+					args: { CommandLine: "rex new '文档中文化' --window '文档中文化' -- pi" },
+				},
+			},
+			deps,
+		);
+
+		const storeAfterNew = loadStore(storePath);
+		assert.equal(storeAfterNew[newSid]?.autoLabel, "文档中文化");
+		assert.equal(storeAfterNew[newSid]?.locked, false);
+		assert.equal(storeAfterNew[newSessionWid]?.autoLabel, "文档中文化");
+		assert.equal(storeAfterNew[newSessionWid]?.sessionId, newSid);
+		assert.equal(storeAfterNew[newSessionWid]?.locked, false);
+		assert.equal(
+			resolveTargetOwnership({ id: newSid, label: "文档中文化", kind: "session" }, storePath, "local"),
+			"auto-managed",
+		);
+
+		// 2) Agent runs `rex window new '日志监控'` in current session
+		currentInspect = makeInspect({
+			sessionId: curSid,
+			sessionLabel: "PR检视意见",
+			currentWindow: currentInspect.currentWindow,
+			windows: [
+				currentInspect.currentWindow,
+				{ windowId: newSiblingWid, label: "日志监控", blockIds: ["block:b3"], blockCount: 1 },
+			],
+		});
+		await handleHookEvent(
+			{
+				hookEventName: "PostToolUse",
+				conversationId: "conv-create",
+				toolCall: {
+					name: "run_command",
+					args: { CommandLine: "rex window new '日志监控' --json" },
+				},
+			},
+			deps,
+		);
+
+		const storeAfterWin = loadStore(storePath);
+		assert.equal(storeAfterWin[newSiblingWid]?.autoLabel, "日志监控");
+		assert.equal(storeAfterWin[newSiblingWid]?.sessionId, curSid);
+		assert.equal(storeAfterWin[newSiblingWid]?.locked, false);
+
+		// 3) Unrelated commands containing "new" must not trigger false matches
+		assert.deepEqual(detectRexCreateCommand("rex send 'create a new file'"), {
+			sessionCreated: false,
+			windowCreated: false,
+		});
+		assert.deepEqual(
+			extractCreatedIdsFromOutput(`{"session_id":"${newSid}","window_id":"${newSessionWid}"}`),
+			{ sessionIds: [newSid], windowIds: [newSessionWid] },
+		);
+
+		// 4) Pre-existing locked entry is never overwritten
+		saveStore(
+			{
+				...storeAfterWin,
+				[newSid]: { kind: "session", locked: true, server: "local", updatedAt: Date.now() },
+			},
+			storePath,
+		);
+		await registerAutoManagedCreatedTargets(
+			{ createdSessionIds: [newSid] },
+			{ storePath, server: "local", inspectSession: deps.inspectSession },
+		);
+		assert.equal(loadStore(storePath)[newSid]?.locked, true);
+	});
+});
+
+describe("pruneStoreEntries & instructions", () => {
+	it("prunes closed sessions/windows on current server while preserving other servers", () => {
+		const now = Date.now();
+		const store = {
+			"session:s1": { kind: "session", autoLabel: "active", server: "local", updatedAt: now },
+			"session:closed": { kind: "session", autoLabel: "old", server: "local", updatedAt: now },
+			"window:w1": { kind: "window", sessionId: "session:s1", autoLabel: "t1", server: "local", updatedAt: now },
+			"window:closed": { kind: "window", sessionId: "session:s1", autoLabel: "t2", server: "local", updatedAt: now },
+			"session:remote": { kind: "session", autoLabel: "rem", server: "ssh://box", updatedAt: now },
+		};
+		const { next, removed } = pruneStoreEntries(
+			store,
+			new Set(["session:s1"]),
+			"session:s1",
+			"local",
+			now,
+			new Set(["window:w1"]),
+		);
+		assert.equal(removed, 2);
+		assert.ok(next["session:s1"]);
+		assert.ok(next["window:w1"]);
+		assert.ok(next["session:remote"]);
+		assert.equal(next["session:closed"], undefined);
+		assert.equal(next["window:closed"], undefined);
+	});
+
+	it("omits auto-managed labels from signature so agent self-renames don't trigger extra PreInvocation injections", () => {
+		const sig1 = computeStateSignature(
+			makeInspect({ sessionLabel: "PR44363检视" }),
+			"auto-managed",
+			"auto-managed",
+		);
+		const sig2 = computeStateSignature(
+			makeInspect({ sessionLabel: "PR检视意见" }),
+			"auto-managed",
+			"auto-managed",
+		);
+		assert.equal(sig1, sig2);
+
+		const text = buildNamingInstructions(
+			makeInspect({ sessionLabel: "PR44363检视" }),
+			"auto-managed",
+			"auto-managed",
+		);
+		assert.match(text, /rex_rename/);
+	});
+});

@@ -1,0 +1,17 @@
+{
+  "name": "agy-rex-hook",
+  "version": "0.1.0",
+  "description": "Antigravity CLI plugin that bridges Rex terminal context and smart two-level Session + Tab auto-naming with manual-lock protection",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/TallMessiWu/agy-rex-hook.git"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node --test src/core.test.mjs"
+  }
+}
