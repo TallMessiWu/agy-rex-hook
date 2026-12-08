@@ -784,12 +784,12 @@ export function buildNamingInstructions(inspect, sessionMode, windowMode) {
 
 	if (sessionMode !== "manual-locked") {
 		lines.push(
-			"- Session naming (`sessionLabel`): in a single-tab session, match the task (and update if it clearly pivots). In a multi-tab session, if the current auto-managed session label is too narrow for only one tab's subtask (e.g. `PR44363检视意见` while another tab works on `PR 44364`), **generalize** it to a concise shared theme covering the tabs (e.g. `PR检视意见`) — do NOT overwrite it with only the new tab's narrow ID.",
+			"- Session naming (`sessionLabel`): capture the core, stable topic of the session (e.g. `PR检视`), not transient execution/batch/dispatch modifiers (avoid filler like `批量`, `并行`, `多个`, `调度`, `处理`, `意见`). In a single-tab session, match the topic (and update if it clearly pivots). In a multi-tab session, if the current auto-managed session label is too narrow for only one tab's subtask (e.g. `PR44363检视` while another tab works on `PR 44364`), **generalize** it to a concise shared theme covering the tabs (e.g. `PR检视`) — do NOT overwrite it with only the new tab's narrow ID.",
 		);
 	}
 
 	lines.push(
-		"- Language & style: match the user's language. For Chinese conversations, use a concise Chinese label (4-10 characters, e.g. `排查PDF乱码`, `PR检视意见`, `PR44363检视`); for English conversations, use 2-4 concise lowercase words joined by hyphens (e.g. `fix-login-redirect`, `pr-review`). No quotes or trailing punctuation.",
+		"- Language & style: match the user's language. Prefer the shortest clear label without padding or filler words, while allowing longer labels when specific identifiers or qualifiers are genuinely needed for clarity. For Chinese conversations, use a concise Chinese/mixed topic phrase (e.g. `PR检视`, `排查PDF乱码`, `PR44363检视`); for English conversations, use concise lowercase words joined by hyphens, typically 2-4 words (e.g. `pr-review`, `fix-login-redirect`). No quotes or trailing punctuation.",
 		"- Keep any mention of the rename brief (or omit it). If renaming fails, continue the task.",
 	);
 

@@ -487,5 +487,8 @@ describe("pruneStoreEntries & instructions", () => {
 			"auto-managed",
 		);
 		assert.match(text, /rex_rename/);
+		assert.match(text, /`PR检视`/);
+		assert.doesNotMatch(text, /4-10 characters/);
+		assert.doesNotMatch(text, /PR检视意见/);
 	});
 });
