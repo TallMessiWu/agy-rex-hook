@@ -1003,6 +1003,12 @@ describe("one-time naming & conversation title", () => {
 		assert.equal(needsRexAutoNaming(singleInspect, "manual-locked", "auto-managed"), false);
 		assert.equal(needsRexAutoNaming(singleInspect, "auto-managed", "auto-managed"), true);
 
+		const singleText = buildNamingInstructions(singleInspect, "auto-managed", "auto-managed");
+		assert.match(singleText, /Session is auto-managed \(unlocked\)/);
+		assert.match(singleText, /actively call `rex_rename` with a new `sessionLabel`/);
+		assert.doesNotMatch(singleText, /Current tab is auto-managed \(unlocked\)/);
+		assert.match(singleText, /this tab has only 1 pane — do NOT pass `windowLabel`/);
+
 		const multiPaneWin = {
 			windowId: "window:w1",
 			label: "Window 1",
@@ -1012,7 +1018,14 @@ describe("one-time naming & conversation title", () => {
 		const multiInspect = makeInspect({ windows: [multiPaneWin], currentWindow: multiPaneWin });
 		assert.equal(needsRexAutoNaming(multiInspect, "manual-locked", "auto-managed"), true);
 		const multiText = buildNamingInstructions(multiInspect, "auto-managed", "auto-managed");
+		assert.match(multiText, /Session is auto-managed \(unlocked\)/);
+		assert.match(multiText, /Current tab is auto-managed \(unlocked\)/);
 		assert.match(multiText, /this tab has multiple panes — synthesize/);
+
+		const sessionLockedMulti = buildNamingInstructions(multiInspect, "manual-locked", "auto-managed");
+		assert.match(sessionLockedMulti, /Session is user-locked/);
+		assert.doesNotMatch(sessionLockedMulti, /Session is auto-managed \(unlocked\)/);
+		assert.match(sessionLockedMulti, /Current tab is auto-managed \(unlocked\)/);
 
 		assert.equal(
 			shouldMarkNamingDone({

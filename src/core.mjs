@@ -1033,6 +1033,10 @@ export function buildNamingInstructions(inspect, sessionMode, windowMode, option
 		lines.push(
 			"- Session is untracked: if its label is a meaningless random/generic placeholder (e.g. `floral-ember`, `Onboarding`, `default`), rename it on the first request that identifies the work. If it already looks like a meaningful project, repository, or user-chosen name (including any Chinese label or workspace name), treat it as user-named and do NOT overwrite it automatically.",
 		);
+	} else {
+		lines.push(
+			"- Session is auto-managed (unlocked): compare the current session label against ALL working tabs in the layout (plus your own task). If the current label is a placeholder, outdated, or too narrow to cover the active tabs (for example, it still reflects an earlier tab's topic after new tabs were added), actively call `rex_rename` with a new `sessionLabel` on the first request without waiting for the user to ask. Skip only if the current label already accurately summarizes all working tabs.",
+		);
 	}
 
 	if (currentWin && windowMode === "manual-locked") {
@@ -1042,6 +1046,10 @@ export function buildNamingInstructions(inspect, sessionMode, windowMode, option
 	} else if (currentWin && windowMode === "inspect-first" && isMultiPaneTab) {
 		lines.push(
 			"- Current tab is untracked: rename it if its label is a generic placeholder (e.g. `Window 264dc4ae`, `shell`, `Untitled`); if it already looks like a meaningful user-chosen name, do NOT overwrite it automatically.",
+		);
+	} else if (currentWin && windowMode === "auto-managed" && isMultiPaneTab) {
+		lines.push(
+			"- Current tab is auto-managed (unlocked): compare the current tab label against all panes in this tab (plus your own task). If it is a placeholder, outdated, or too narrow, actively call `rex_rename` with an updated `windowLabel` on the first request without waiting for the user to ask. Skip only if the current label already accurately summarizes the tab.",
 		);
 	}
 

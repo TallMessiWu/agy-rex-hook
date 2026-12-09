@@ -1,5 +1,5 @@
 {
   "name": "agy-rex-hook",
   "description": "Antigravity plugin bridging Rex terminal context with smart two-level Session + Tab auto-naming, manual-lock protection, and natural-language rename tools.",
-  "version": "0.3.1"
+  "version": "0.3.2"
 }
