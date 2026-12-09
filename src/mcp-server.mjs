@@ -21,7 +21,7 @@ import {
 
 const SERVER_INFO = {
 	name: "agy-rex-hook",
-	version: "0.3.2",
+	version: "0.3.3",
 };
 
 const SUPPORTED_PROTOCOL_VERSIONS = new Set([

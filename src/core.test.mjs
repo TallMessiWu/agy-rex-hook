@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
@@ -27,7 +27,7 @@ import {
 	saveStore,
 	shouldMarkNamingDone,
 } from "./core.mjs";
-import { handleHookEvent } from "./hooks.mjs";
+import { CONV_SNAPSHOT_MAX_AGE_MS, getConvSnapshotPath, handleHookEvent, pruneConvSnapshots } from "./hooks.mjs";
 import { handleRpcRequest } from "./mcp-server.mjs";
 import { renameConversation } from "./rename-conversation.mjs";
 
@@ -1068,5 +1068,105 @@ describe("one-time naming & conversation title", () => {
 		const pre = await handleHookEvent({ hookEventName: "PreInvocation", conversationId: "conv-1p-locked" }, deps);
 		assert.deepEqual(pre, {});
 		assert.equal(enrichCalls, 0);
+	});
+
+	it("prunes closed-session, closed-tab, expired, and orphaned tmp conversation snapshots on SessionStart", async () => {
+		const dir = makeTempDir();
+		const now = Date.now();
+		const oldTime = now - CONV_SNAPSHOT_MAX_AGE_MS - 60_000;
+
+		const writeSnap = (convId, data, mtimeMs = now) => {
+			const p = getConvSnapshotPath(convId, dir);
+			writeFileSync(p, `${JSON.stringify(data)}\n`, "utf8");
+			const sec = mtimeMs / 1000;
+			utimesSync(p, sec, sec);
+			return p;
+		};
+
+		const closedSessionPath = writeSnap("conv-closed-sess", {
+			server: "local",
+			inspect: { sessionId: "session:dead", currentWindow: { windowId: "window:w-dead" } },
+			updatedAt: now,
+		});
+		const legacyClosedSessionPath = writeSnap("conv-legacy-dead", {
+			inspect: { sessionId: "session:dead2", currentWindow: { windowId: "window:w-dead2" } },
+			updatedAt: now,
+		});
+		const closedTabPath = writeSnap("conv-closed-tab", {
+			server: "local",
+			inspect: { sessionId: "session:s1", currentWindow: { windowId: "window:w-closed" } },
+			updatedAt: now,
+		});
+		const expiredOtherServerPath = writeSnap(
+			"conv-expired-remote",
+			{
+				server: "ssh://other",
+				inspect: { sessionId: "session:remote-old", currentWindow: { windowId: "window:w-r" } },
+				updatedAt: oldTime,
+			},
+			oldTime,
+		);
+		const liveOtherSessionPath = writeSnap("conv-live-other", {
+			server: "local",
+			inspect: { sessionId: "session:s2", currentWindow: { windowId: "window:w2" } },
+			updatedAt: now,
+		});
+		const liveSameSessionTabPath = writeSnap("conv-live-tab", {
+			server: "local",
+			inspect: { sessionId: "session:s1", currentWindow: { windowId: "window:w1" } },
+			updatedAt: now,
+		});
+		const liveOtherServerPath = writeSnap("conv-other-server", {
+			server: "ssh://other",
+			inspect: { sessionId: "session:remote-live", currentWindow: { windowId: "window:w-r2" } },
+			updatedAt: now,
+		});
+		const orphanTmpPath = path.join(dir, "agy-rex-hook-conv-orphan.json.1234.abc.tmp");
+		writeFileSync(orphanTmpPath, "partial", "utf8");
+		utimesSync(orphanTmpPath, (now - 2 * 60 * 60 * 1000) / 1000, (now - 2 * 60 * 60 * 1000) / 1000);
+		const unrelatedPath = path.join(dir, "other-tool.json");
+		writeFileSync(unrelatedPath, "{}", "utf8");
+
+		// Safety guard: if currentSessionId is missing from liveSessionIds, do not prune closed sessions
+		const guardedRemoved = pruneConvSnapshots({
+			tmpDir: dir,
+			liveSessionIds: new Set(["session:s2"]),
+			currentSessionId: "session:s1",
+			currentWindowIds: new Set(["window:w1"]),
+			currentServer: "local",
+			now,
+		});
+		// Only expired remote snapshot + orphaned tmp file should be removed under guard
+		assert.equal(guardedRemoved, 2);
+		assert.equal(existsSync(expiredOtherServerPath), false);
+		assert.equal(existsSync(orphanTmpPath), false);
+		assert.equal(existsSync(closedSessionPath), true);
+		assert.equal(existsSync(closedTabPath), true);
+
+		// SessionStart runs full pruning when liveSessionIds confirms current session is present
+		const storePath = path.join(dir, "labels.json");
+		await handleHookEvent(
+			{ hookEventName: "SessionStart", conversationId: "conv-current" },
+			{
+				isInRex: () => true,
+				storePath,
+				server: "local",
+				tmpDir: dir,
+				getBaseContext: async () => "ctx",
+				inspect: async () => makeInspect({ sessionId: "session:s1" }),
+				listLiveSessionIds: async () => new Set(["session:s1", "session:s2"]),
+				pruneClosedEntries: async () => 0,
+				readConvTitle: () => "已有标题",
+			},
+		);
+
+		assert.equal(existsSync(closedSessionPath), false);
+		assert.equal(existsSync(legacyClosedSessionPath), false);
+		assert.equal(existsSync(closedTabPath), false);
+		assert.equal(existsSync(liveOtherSessionPath), true);
+		assert.equal(existsSync(liveSameSessionTabPath), true);
+		assert.equal(existsSync(liveOtherServerPath), true);
+		assert.equal(existsSync(unrelatedPath), true);
+		assert.equal(existsSync(getConvSnapshotPath("conv-current", dir)), true);
 	});
 });

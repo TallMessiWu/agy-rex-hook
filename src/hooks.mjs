@@ -11,7 +11,15 @@
  * - Stop: fallback reconciliation at end of turn.
  */
 
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import {
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	statSync,
+	unlinkSync,
+	writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -24,6 +32,7 @@ import {
 	enrichInspectWithBlockInfo,
 	extractCreatedIdsFromOutput,
 	extractTargetSessionFromCommand,
+	getCurrentServer,
 	getRexBaseContext,
 	inspectRexSession,
 	inspectRexState,
@@ -56,9 +65,128 @@ function resolveAppDataDir(payload) {
 	return path.join(os.homedir(), ".gemini", "antigravity-cli");
 }
 
+export const CONV_SNAPSHOT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const CONV_TMP_MAX_AGE_MS = 60 * 60 * 1000;
+const CONV_CORRUPT_GRACE_MS = 5 * 60 * 1000;
+const CONV_SNAPSHOT_FILE_RE = /^agy-rex-hook-conv-.+\.json$/;
+const CONV_SNAPSHOT_TMP_RE = /^agy-rex-hook-conv-.+\.json\..+\.tmp$/;
+
 export function getConvSnapshotPath(conversationId, tmpDir = os.tmpdir()) {
 	const safeId = (conversationId || "default").replace(/[^a-zA-Z0-9_-]/g, "_");
 	return path.join(tmpDir, `agy-rex-hook-conv-${safeId}.json`);
+}
+
+function tryUnlink(filePath) {
+	try {
+		unlinkSync(filePath);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Prune stale conversation snapshot files in `tmpDir`, mirroring pi-rex-hook's GC:
+ * - Removes snapshots belonging to closed Rex sessions or closed tabs in the current session
+ *   on the same server (when `liveSessionIds` confirms `currentSessionId` is present).
+ * - Removes any snapshot whose mtime or `updatedAt` exceeds `maxAgeMs` (default 7 days).
+ * - Removes orphaned atomic-write `.tmp` files older than 1 hour.
+ */
+export function pruneConvSnapshots({
+	tmpDir = os.tmpdir(),
+	liveSessionIds = null,
+	currentSessionId = "",
+	currentWindowIds = null,
+	currentServer = getCurrentServer(),
+	excludePath = "",
+	now = Date.now(),
+	maxAgeMs = CONV_SNAPSHOT_MAX_AGE_MS,
+} = {}) {
+	let entries;
+	try {
+		entries = readdirSync(tmpDir);
+	} catch {
+		return 0;
+	}
+
+	const excludeResolved = excludePath ? path.resolve(excludePath) : "";
+	const liveSet =
+		liveSessionIds instanceof Set
+			? liveSessionIds
+			: Array.isArray(liveSessionIds)
+				? new Set(liveSessionIds)
+				: null;
+	const canPruneClosed = Boolean(liveSet && currentSessionId && liveSet.has(currentSessionId));
+	const winSet =
+		currentWindowIds instanceof Set
+			? currentWindowIds
+			: Array.isArray(currentWindowIds)
+				? new Set(currentWindowIds)
+				: null;
+
+	let removed = 0;
+
+	for (const name of entries) {
+		const isTmp = CONV_SNAPSHOT_TMP_RE.test(name);
+		const isSnap = !isTmp && CONV_SNAPSHOT_FILE_RE.test(name);
+		if (!isTmp && !isSnap) continue;
+
+		const fullPath = path.join(tmpDir, name);
+		if (excludeResolved && path.resolve(fullPath) === excludeResolved) continue;
+
+		let st;
+		try {
+			st = statSync(fullPath);
+		} catch {
+			continue;
+		}
+		if (!st.isFile()) continue;
+
+		if (isTmp) {
+			if (now - st.mtimeMs >= CONV_TMP_MAX_AGE_MS && tryUnlink(fullPath)) {
+				removed += 1;
+			}
+			continue;
+		}
+
+		if (now - st.mtimeMs >= maxAgeMs) {
+			if (tryUnlink(fullPath)) removed += 1;
+			continue;
+		}
+
+		const snap = loadConvSnapshot(fullPath);
+		if (!snap) {
+			if (now - st.mtimeMs >= CONV_CORRUPT_GRACE_MS && tryUnlink(fullPath)) {
+				removed += 1;
+			}
+			continue;
+		}
+
+		if (typeof snap.updatedAt === "number" && now - snap.updatedAt >= maxAgeMs) {
+			if (tryUnlink(fullPath)) removed += 1;
+			continue;
+		}
+
+		if (canPruneClosed) {
+			const sameServer = !snap.server || snap.server === currentServer;
+			const snapSessionId = snap.inspect?.sessionId;
+			const snapWindowId = snap.inspect?.currentWindow?.windowId;
+			if (sameServer && typeof snapSessionId === "string" && snapSessionId) {
+				const sessionClosed = !liveSet.has(snapSessionId);
+				const tabClosedInCurrentSession =
+					snapSessionId === currentSessionId &&
+					Boolean(winSet) &&
+					typeof snapWindowId === "string" &&
+					Boolean(snapWindowId) &&
+					!winSet.has(snapWindowId);
+				if ((sessionClosed || tabClosedInCurrentSession) && tryUnlink(fullPath)) {
+					removed += 1;
+				}
+			}
+		}
+	}
+
+	return removed;
 }
 
 function loadConvSnapshot(snapshotPath) {
@@ -152,6 +280,7 @@ export async function handleHookEvent(payload, deps = {}) {
 			: (id) => readExistingConversationTitle(id, resolveAppDataDir(payload)));
 	const storePath = deps.storePath;
 	const server = deps.server;
+	const effectiveServer = server ?? getCurrentServer();
 	const tmpDir = deps.tmpDir ?? os.tmpdir();
 	const convId = payload?.conversationId || "default";
 	const snapshotPath = getConvSnapshotPath(convId, tmpDir);
@@ -167,6 +296,14 @@ export async function handleHookEvent(payload, deps = {}) {
 
 			const { sessionMode, windowMode } = resolveInspectModes(inspect, storePath, server);
 			await pruneFn(inspect, { storePath, server, execRex: deps.execRex }).catch(() => {});
+			pruneConvSnapshots({
+				tmpDir,
+				liveSessionIds,
+				currentSessionId: inspect.sessionId,
+				currentWindowIds: new Set(inspect.windows.map((w) => w.windowId)),
+				currentServer: effectiveServer,
+				excludePath: snapshotPath,
+			});
 
 			const existingConversationTitle = await readConvTitleFn(convId);
 			const noRexTarget = !needsRexAutoNaming(inspect, sessionMode, windowMode);
@@ -175,6 +312,7 @@ export async function handleHookEvent(payload, deps = {}) {
 			if (noRexTarget && !needsConvTitle) {
 				const signature = computeStateSignature(inspect, sessionMode, windowMode);
 				saveConvSnapshot(snapshotPath, {
+					server: effectiveServer,
 					signature,
 					layoutSig: null,
 					inspect,
@@ -204,6 +342,7 @@ export async function handleHookEvent(payload, deps = {}) {
 			const enriched = (await enrichFn(inspect)) ?? inspect;
 			const signature = computeStateSignature(inspect, sessionMode, windowMode);
 			saveConvSnapshot(snapshotPath, {
+				server: effectiveServer,
 				signature,
 				layoutSig: computeLayoutSignature(enriched),
 				inspect,
@@ -270,6 +409,7 @@ export async function handleHookEvent(payload, deps = {}) {
 
 				if (noRexTarget && !needsConvTitle) {
 					saveConvSnapshot(snapshotPath, {
+						server: effectiveServer,
 						signature,
 						layoutSig: null,
 						inspect,
@@ -296,6 +436,7 @@ export async function handleHookEvent(payload, deps = {}) {
 				const enriched = (await enrichFn(inspect)) ?? inspect;
 				const layoutSig = computeLayoutSignature(enriched);
 				saveConvSnapshot(snapshotPath, {
+					server: effectiveServer,
 					signature,
 					layoutSig,
 					inspect,
