@@ -1,6 +1,6 @@
 {
   "name": "agy-rex-hook",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Antigravity CLI plugin that bridges Rex terminal context and smart two-level Session + Tab auto-naming with manual-lock protection",
   "type": "module",
   "license": "MIT",

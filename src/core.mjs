@@ -453,12 +453,116 @@ export async function getRexBaseContext(execRex = runRex) {
 	return legacy ? stripDefaultNamingParagraph(legacy) : null;
 }
 
+/**
+ * Built-in random session label word lists from Rex server's
+ * `(*Sessions).generateDefaultSessionLabel` (`<adjective>-<noun>`).
+ */
+const REX_SESSION_ADJECTIVES = new Set([
+	"amber",
+	"arid",
+	"bold",
+	"brave",
+	"calm",
+	"cosmic",
+	"crisp",
+	"dawn",
+	"drifting",
+	"dusty",
+	"eager",
+	"electric",
+	"fading",
+	"floral",
+	"gentle",
+	"hidden",
+	"humming",
+	"icy",
+	"lively",
+	"lunar",
+	"misty",
+	"morning",
+	"polished",
+	"quiet",
+	"restless",
+	"rolling",
+	"shy",
+	"silent",
+	"solar",
+	"sparkling",
+	"still",
+	"sunlit",
+	"tidal",
+	"twilight",
+	"wandering",
+	"wispy",
+]);
+
+const REX_SESSION_NOUNS = new Set([
+	"atoll",
+	"basin",
+	"bay",
+	"brook",
+	"canyon",
+	"cedar",
+	"cliff",
+	"cove",
+	"dune",
+	"ember",
+	"fjord",
+	"forest",
+	"glade",
+	"harbour",
+	"hollow",
+	"lagoon",
+	"meadow",
+	"mesa",
+	"moor",
+	"orchard",
+	"pine",
+	"prairie",
+	"reef",
+	"ridge",
+	"river",
+	"shoal",
+	"sierra",
+	"spire",
+	"steppe",
+	"summit",
+	"thicket",
+	"tundra",
+	"valley",
+	"willow",
+	"alcove",
+	"bluff",
+	"creek",
+	"delta",
+	"grotto",
+	"isle",
+	"marsh",
+	"narrows",
+	"oasis",
+	"quarry",
+	"savanna",
+	"strait",
+	"terrace",
+	"vale",
+]);
+
+const REX_RANDOM_SESSION_RE = /^([a-z]+)-([a-z]+)(?:-\d+)?$/;
+
+export function isRexRandomSessionLabel(label) {
+	const trimmed = (label || "").trim().toLowerCase();
+	const match = REX_RANDOM_SESSION_RE.exec(trimmed);
+	if (!match) return false;
+	return REX_SESSION_ADJECTIVES.has(match[1]) && REX_SESSION_NOUNS.has(match[2]);
+}
+
 export function isBuiltinPlaceholder(label) {
 	const trimmed = (label || "").trim();
 	if (!trimmed) return true;
 	if (/^onboarding$/i.test(trimmed)) return true;
 	if (/^session(?:\s+[a-z0-9-]+)?$/i.test(trimmed)) return true;
 	if (/^untitled$/i.test(trimmed)) return true;
+	if (isRexRandomSessionLabel(trimmed)) return true;
 	return false;
 }
 

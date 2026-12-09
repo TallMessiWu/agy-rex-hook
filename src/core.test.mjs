@@ -12,6 +12,8 @@ import {
 	detectRexCreateCommand,
 	enrichInspectWithBlockInfo,
 	extractCreatedIdsFromOutput,
+	isBuiltinPlaceholder,
+	isRexRandomSessionLabel,
 	isShortGreeting,
 	loadStore,
 	needsRexAutoNaming,
@@ -824,7 +826,61 @@ describe("one-time naming & conversation title", () => {
 			}),
 			true,
 		);
+		assert.equal(
+			shouldMarkNamingDone({
+				sessionMode: "auto-managed",
+				windowMode: "auto-managed",
+				sessionLabel: "drifting-meadow",
+				windowLabel: "Window 1234",
+				windowBlockCount: 1,
+				rexRenamed: false,
+				convTitleRenamed: false,
+				lastUserInput: "帮我清理 Ghostty 残留",
+				namingPromptTurns: 1,
+			}),
+			false,
+		);
+		assert.equal(
+			shouldMarkNamingDone({
+				sessionMode: "auto-managed",
+				windowMode: "auto-managed",
+				sessionLabel: "drifting-meadow",
+				windowLabel: "Window 1234",
+				windowBlockCount: 1,
+				rexRenamed: false,
+				convTitleRenamed: false,
+				lastUserInput: "继续",
+				namingPromptTurns: 2,
+			}),
+			true,
+		);
 		assert.match(buildCompletedNamingInstructions(), /Automatic naming for this conversation is complete/);
+	});
+
+	it("recognizes Rex server random session labels as built-in placeholders", () => {
+		assert.equal(isRexRandomSessionLabel("drifting-meadow"), true);
+		assert.equal(isRexRandomSessionLabel("floral-ember"), true);
+		assert.equal(isRexRandomSessionLabel("quiet-meadow"), true);
+		assert.equal(isRexRandomSessionLabel("drifting-meadow-2"), true);
+		assert.equal(isRexRandomSessionLabel("amber-atoll"), true);
+		assert.equal(isRexRandomSessionLabel("wispy-vale"), true);
+		assert.equal(isRexRandomSessionLabel("sglang-forge"), false);
+		assert.equal(isRexRandomSessionLabel("pr-review"), false);
+		assert.equal(isRexRandomSessionLabel("fix-login"), false);
+
+		assert.equal(isBuiltinPlaceholder("drifting-meadow"), true);
+		assert.equal(isBuiltinPlaceholder("sglang-forge"), false);
+
+		const dir = makeTempDir();
+		const storePath = path.join(dir, "labels.json");
+		assert.equal(
+			resolveTargetOwnership({ id: "session:s1", label: "drifting-meadow", kind: "session" }, storePath, "local"),
+			"auto-managed",
+		);
+		assert.equal(
+			resolveTargetOwnership({ id: "session:s2", label: "sglang-forge", kind: "session" }, storePath, "local"),
+			"inspect-first",
+		);
 	});
 
 	it("renameConversation calls UpdateConversation and handles errors", async () => {
