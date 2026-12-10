@@ -267,7 +267,12 @@ export async function handleHookEvent(payload, deps = {}) {
 		deps.enrichInspect ??
 		(deps.inspect && !deps.execRex
 			? async (i) => i
-			: (i) => enrichInspectWithBlockInfo(i, deps.execRex));
+			: (i, opts = {}) =>
+					enrichInspectWithBlockInfo(i, deps.execRex, {
+						currentCwd: process.cwd(),
+						currentHome: os.homedir(),
+						...opts,
+					}));
 	const pruneFn = deps.pruneClosedEntries ?? pruneClosedEntries;
 	const renameScript =
 		deps.renameConversationScript !== undefined
@@ -339,7 +344,12 @@ export async function handleHookEvent(payload, deps = {}) {
 				};
 			}
 
-			const enriched = (await enrichFn(inspect)) ?? inspect;
+			const probeCurrentWindowPanes = Boolean(
+				inspect.currentWindow &&
+					inspect.currentWindow.blockCount > 1 &&
+					windowMode !== "manual-locked",
+			);
+			const enriched = (await enrichFn(inspect, { probeCurrentWindowPanes })) ?? inspect;
 			const signature = computeStateSignature(inspect, sessionMode, windowMode);
 			saveConvSnapshot(snapshotPath, {
 				server: effectiveServer,
@@ -433,7 +443,12 @@ export async function handleHookEvent(payload, deps = {}) {
 					};
 				}
 
-				const enriched = (await enrichFn(inspect)) ?? inspect;
+				const probeCurrentWindowPanes = Boolean(
+					inspect.currentWindow &&
+						inspect.currentWindow.blockCount > 1 &&
+						windowMode !== "manual-locked",
+				);
+				const enriched = (await enrichFn(inspect, { probeCurrentWindowPanes })) ?? inspect;
 				const layoutSig = computeLayoutSignature(enriched);
 				saveConvSnapshot(snapshotPath, {
 					server: effectiveServer,
@@ -468,7 +483,12 @@ export async function handleHookEvent(payload, deps = {}) {
 			const existingConversationTitle =
 				prev.existingConversationTitle || (await readConvTitleFn(convId));
 			const needsConvTitle = Boolean(renameScript && !existingConversationTitle);
-			const enriched = (await enrichFn(inspect)) ?? inspect;
+			const probeCurrentWindowPanes = Boolean(
+				inspect.currentWindow &&
+					inspect.currentWindow.blockCount > 1 &&
+					windowMode !== "manual-locked",
+			);
+			const enriched = (await enrichFn(inspect, { probeCurrentWindowPanes })) ?? inspect;
 			const layoutSig = computeLayoutSignature(enriched);
 
 			saveConvSnapshot(snapshotPath, {

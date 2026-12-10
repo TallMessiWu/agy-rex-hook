@@ -12,6 +12,7 @@ import {
 	detectRexCreateCommand,
 	enrichInspectWithBlockInfo,
 	extractCreatedIdsFromOutput,
+	extractProjectName,
 	isBuiltinPlaceholder,
 	isRexRandomSessionLabel,
 	isShortGreeting,
@@ -28,6 +29,7 @@ import {
 	resolveTargetOwnership,
 	saveStore,
 	shouldMarkNamingDone,
+	summarizeSessionTabs,
 } from "./core.mjs";
 import { CONV_SNAPSHOT_MAX_AGE_MS, getConvSnapshotPath, handleHookEvent, pruneConvSnapshots } from "./hooks.mjs";
 import { handleRpcRequest } from "./mcp-server.mjs";
@@ -261,12 +263,15 @@ describe("pane layout context", () => {
 		const text = buildNamingInstructions(enriched, "auto-managed", "auto-managed");
 		assert.match(text, /3 tabs/);
 		assert.match(text, /1 pane\)/);
-		assert.match(text, /Session layout/);
-		assert.match(text, /Tab `agy\u81ea\u52a8\u5316\u529f\u80fd` \(current tab\):\n {2}- this conversation \(you\)/);
-		assert.match(text, /Tab `Window b355c147` \(default name\):\n {2}- "\u03c0 - Clash TUN/);
+		assert.match(text, /Session layout in left-to-right tab order/);
+		assert.match(text, /Tab 1 `agy\u81ea\u52a8\u5316\u529f\u80fd` \(current tab\):\n {2}- this conversation \(you\)/);
+		assert.match(text, /Tab 2 `Window b355c147` \(default name\):\n {2}- "\u03c0 - Clash TUN/);
 		assert.match(text, /idle shell \(zsh, in Codes\)/);
 		assert.match(text, /call `rex_rename` with `sessionLabel`/);
 		assert.match(text, /do NOT pass `windowLabel` automatically/);
+		assert.match(text, /4-level priority/);
+		assert.match(text, /anchor the LEFTMOST 2 working tabs/);
+		assert.match(text, /WITHOUT any count number/);
 		assert.doesNotMatch(text, /Current tab is untracked/);
 		assert.doesNotMatch(text, /Other named tabs/);
 
@@ -1224,5 +1229,192 @@ describe("one-time naming & conversation title", () => {
 		assert.equal(existsSync(liveOtherServerPath), true);
 		assert.equal(existsSync(unrelatedPath), true);
 		assert.equal(existsSync(getConvSnapshotPath("conv-current", dir)), true);
+	});
+});
+
+describe("scalable tab-fair probing & 4-level multi-tab naming", () => {
+	it("probePane captures title and cwd/isHome together and extractProjectName filters generic dirs", async () => {
+		const fake = makeFakeRex({
+			"block:proj": {
+				title: { title: "✦ 排查OOM - sglang-forge" },
+				process: {
+					home: "/Users/x",
+					foreground: { name: "node", argv0: "agy", cwd: "/Users/x/Codes/sglang-forge" },
+				},
+			},
+			"block:home": {
+				title: { title: "✦ 聊天" },
+				process: {
+					home: "/Users/x",
+					foreground: { name: "node", argv0: "agy", cwd: "/Users/x/" },
+				},
+			},
+			"block:generic": {
+				title: { title: "✦ 杂项" },
+				process: {
+					home: "/Users/x",
+					foreground: { name: "node", argv0: "agy", cwd: "/Users/x/Codes" },
+				},
+			},
+		});
+
+		const proj = await probePane("block:proj", fake);
+		assert.equal(proj.title, "✦ 排查OOM - sglang-forge");
+		assert.equal(proj.cwd, "sglang-forge");
+		assert.equal(extractProjectName(proj), "sglang-forge");
+
+		const homePane = await probePane("block:home", fake);
+		assert.equal(homePane.isHome, true);
+		assert.equal(extractProjectName(homePane), null);
+
+		const genericPane = await probePane("block:generic", fake);
+		assert.equal(genericPane.cwd, "Codes");
+		assert.equal(extractProjectName(genericPane), null);
+	});
+
+	it("enrichInspectWithBlockInfo uses tab-fair probing so earlier multi-pane tabs never starve later tabs", async () => {
+		const table = {};
+		const windows = [];
+
+		for (let t = 1; t <= 2; t++) {
+			const blockIds = [];
+			const blocks = [];
+			for (let p = 1; p <= 10; p++) {
+				const id = `block:t${t}p${p}`;
+				blockIds.push(id);
+				blocks.push({ blockId: id, label: "shell" });
+				table[id] = {
+					title: { title: `Task T${t} P${p}` },
+					process: {
+						home: "/Users/x",
+						foreground: { name: "node", argv0: "agy", cwd: `/Users/x/Codes/repo-${t}` },
+					},
+				};
+			}
+			windows.push({
+				windowId: `window:w${t}`,
+				label: `Window t${t}`,
+				focusedBlockId: `block:t${t}p7`,
+				blockIds,
+				blocks,
+				blockCount: blockIds.length,
+			});
+		}
+
+		// Tab 3: default-named 2-pane tab whose focused pane is idle shell -> fallback to 2nd pane
+		table["block:t3p1"] = {
+			title: { title: "" },
+			process: { home: "/Users/x", foreground: { name: "zsh", argv0: "-zsh", cwd: "/Users/x/Codes" } },
+		};
+		table["block:t3p2"] = {
+			title: { title: "Active worker in tab 3" },
+			process: { home: "/Users/x", foreground: { name: "node", argv0: "agy", cwd: "/Users/x/Codes/worker3" } },
+		};
+		windows.push({
+			windowId: "window:w3",
+			label: "Window t3",
+			focusedBlockId: "block:t3p1",
+			blockIds: ["block:t3p1", "block:t3p2"],
+			blocks: [
+				{ blockId: "block:t3p1", label: "shell" },
+				{ blockId: "block:t3p2", label: "shell" },
+			],
+			blockCount: 2,
+		});
+
+		for (let t = 4; t <= 13; t++) {
+			const id = `block:t${t}p1`;
+			table[id] = {
+				title: { title: `Topic ${t}` },
+				process: {
+					home: "/Users/x",
+					foreground: { name: "node", argv0: "agy", cwd: `/Users/x/Codes/proj-${t}` },
+				},
+			};
+			windows.push({
+				windowId: `window:w${t}`,
+				label: `Window t${t}`,
+				focusedBlockId: id,
+				blockIds: [id],
+				blocks: [{ blockId: id, label: "shell" }],
+				blockCount: 1,
+			});
+		}
+
+		const calls = [];
+		const inspect = {
+			sessionId: "session:big",
+			sessionLabel: "floral-ember",
+			windows,
+			currentWindow: windows[12],
+		};
+
+		const enriched = await enrichInspectWithBlockInfo(inspect, makeFakeRex(table, calls), {
+			currentBlockId: "block:t13p1",
+			currentCwd: "/Users/x/Codes/proj-13",
+			currentHome: "/Users/x",
+		});
+
+		assert.equal(enriched.windows[0].blocks[6].info?.title, "Task T1 P7");
+		assert.equal(enriched.windows[0].blocks[0].skipped, true);
+		assert.equal(enriched.windows[2].blocks[1].info?.title, "Active worker in tab 3");
+		for (let idx = 3; idx <= 11; idx++) {
+			assert.equal(enriched.windows[idx].blocks[0].info?.title, `Topic ${idx + 1}`);
+		}
+		assert.equal(calls.some((a) => a.includes("block:t13p1")), false);
+		assert.equal(enriched.windows[12].blocks[0].isSelf, true);
+		assert.equal(enriched.windows[12].blocks[0].info?.cwd, "proj-13");
+	});
+
+	it("summarizeSessionTabs & buildNamingInstructions scale to 45 tabs with left-to-right order and dominant project", () => {
+		const windows = [];
+		for (let i = 1; i <= 45; i++) {
+			windows.push({
+				windowId: `window:w${i}`,
+				label: `Window ${i}`,
+				blockIds: [`block:b${i}`],
+				blocks: [
+					{
+						blockId: `block:b${i}`,
+						label: "shell",
+						...(i === 25 ? { isSelf: true } : {}),
+						info: {
+							probed: true,
+							title: `Topic ${i}`,
+							cwd: i <= 35 ? "sglang-forge" : `misc-${i}`,
+						},
+					},
+				],
+				blockCount: 1,
+			});
+		}
+
+		const inspect = {
+			sessionId: "session:45",
+			sessionLabel: "floral-ember",
+			windows,
+			currentWindow: windows[24], // Tab 25 in the middle
+		};
+
+		const overview = summarizeSessionTabs(inspect);
+		assert.equal(overview.totalTabs, 45);
+		assert.equal(overview.workingTabs.length, 45);
+		assert.deepEqual(overview.dominantProject, {
+			name: "sglang-forge",
+			count: 35,
+			total: 45,
+		});
+
+		const prompt = buildNamingInstructions(inspect, "auto-managed", "auto-managed");
+		assert.match(prompt, /45 tabs/);
+		assert.match(prompt, /Project distribution across working tabs: sglang-forge \(35\/45\).*\[dominant project: sglang-forge\]/);
+		assert.match(prompt, /- Tab 1 `Window 1` \(default name\) \[project: sglang-forge\]:/);
+		assert.match(prompt, /- Tab 15 `Window 15` \(default name\) \[project: sglang-forge\]:/);
+		assert.match(prompt, /9 middle tabs omitted/);
+		assert.match(prompt, /- Tab 25 `Window 25` \(current tab\) \[project: sglang-forge\]:/);
+		assert.match(prompt, /15 middle tabs omitted/);
+		assert.match(prompt, /- Tab 41 `Window 41`/);
+		assert.match(prompt, /- Tab 45 `Window 45`/);
+		assert.doesNotMatch(prompt, /- Tab 20 `Window 20`/);
 	});
 });

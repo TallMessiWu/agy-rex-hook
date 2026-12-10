@@ -116,9 +116,14 @@ export function parseSessionInspect(raw, currentBlockId = getCurrentBlockId()) {
 						}
 					}
 				}
+				const focusedBlockId =
+					typeof w.focused_block_id === "string" && w.focused_block_id.trim()
+						? w.focused_block_id.trim()
+						: undefined;
 				windows.push({
 					windowId: w.window_id,
 					label: typeof w.label === "string" ? w.label.trim() : "",
+					...(focusedBlockId ? { focusedBlockId } : {}),
 					blockIds,
 					blocks,
 					blockCount: blockIds.length,
@@ -149,8 +154,39 @@ export function parseSessionInspect(raw, currentBlockId = getCurrentBlockId()) {
 }
 
 const SHELL_PROGRAMS = new Set(["zsh", "bash", "fish", "sh", "nu", "pwsh", "login"]);
+const GENERIC_WORKSPACE_DIRS = new Set([
+	"codes",
+	"code",
+	"workspace",
+	"workspaces",
+	"projects",
+	"project",
+	"repos",
+	"repo",
+	"dev",
+	"src",
+	"work",
+	"tmp",
+	"temp",
+	"var",
+	"etc",
+	"usr",
+	"opt",
+	"users",
+	"home",
+	"root",
+	"desktop",
+	"downloads",
+	"documents",
+]);
 const TITLE_MAX_LEN = 80;
-const MAX_LAYOUT_PANES = 16;
+const DEFAULT_MAX_CURRENT_WINDOW_PANES = 16;
+const DEFAULT_MAX_TAB_PROBES = 64;
+const DEFAULT_PROBE_CONCURRENCY = 8;
+const MAX_PROMPT_TABS = 30;
+const PROMPT_HEAD_TABS = 15;
+const PROMPT_TAIL_TABS = 5;
+const DOMINANT_PROJECT_RATIO = 0.75;
 
 /**
  * Clean a terminal title for prompt use: drop spinner / status glyph prefixes,
@@ -271,62 +307,252 @@ function parseJsonSafe(raw) {
 	}
 }
 
+function stripTrailingSlashes(p) {
+	const normalized = p.replace(/\\/g, "/");
+	if (normalized === "/") return "/";
+	return normalized.replace(/\/+$/, "");
+}
+
+function basenamePosix(p) {
+	const cleaned = stripTrailingSlashes(p.trim());
+	if (!cleaned || cleaned === "/") return "";
+	return path.posix.basename(cleaned);
+}
+
 /**
- * Probe a single pane: prefer its terminal title, otherwise its foreground process.
+ * Extract a meaningful project/repository directory name from pane info,
+ * excluding home directories and generic workspace container folders (like `Codes`, `tmp`, etc.).
+ */
+export function extractProjectName(info) {
+	if (!info || info.isHome || !info.cwd) return null;
+	const cwd = info.cwd.trim();
+	if (!cwd || cwd === "/" || cwd === "~") return null;
+	if (GENERIC_WORKSPACE_DIRS.has(cwd.toLowerCase())) return null;
+	return cwd;
+}
+
+/**
+ * Probe a single pane: fetch terminal title and foreground process info in parallel
+ * so cwd/project context is preserved even when a terminal title is set.
  * Never throws.
  */
 export async function probePane(blockId, execRex = runRex) {
 	try {
-		const titleData = parseJsonSafe(await execRex(["block", "call", "-b", blockId, "title"]));
+		const [titleRaw, procRaw] = await Promise.all([
+			execRex(["block", "call", "-b", blockId, "title"]),
+			execRex(["block", "call", "-b", blockId, "process"]),
+		]);
+		const titleData = parseJsonSafe(titleRaw);
 		const title = normalizeTerminalTitle(titleData?.title);
-		if (title) return { probed: true, title };
 
-		const procData = parseJsonSafe(await execRex(["block", "call", "-b", blockId, "process"]));
+		const procData = parseJsonSafe(procRaw);
 		const fg = procData?.foreground;
-		if (!fg || typeof fg !== "object") return { probed: false };
 
 		let program = "";
-		if (typeof fg.argv0 === "string" && fg.argv0.trim()) {
-			program = path.basename(fg.argv0.trim()).replace(/^-/, "");
-		}
-		if (!program && typeof fg.name === "string") program = fg.name.trim();
-		if (!program) return { probed: false };
+		let cwd = "";
+		let isHome = false;
+		let hasProc = false;
 
-		const cwd = typeof fg.cwd === "string" && fg.cwd ? path.basename(fg.cwd) : "";
-		return { probed: true, program, cwd, isShell: SHELL_PROGRAMS.has(program) };
+		if (fg && typeof fg === "object") {
+			if (typeof fg.argv0 === "string" && fg.argv0.trim()) {
+				program = path.basename(fg.argv0.trim()).replace(/^-/, "");
+			}
+			if (!program && typeof fg.name === "string") program = fg.name.trim();
+
+			const cwdPath = typeof fg.cwd === "string" ? fg.cwd.trim() : "";
+			const homePath = typeof procData?.home === "string" ? procData.home.trim() : "";
+			if (cwdPath) {
+				cwd = basenamePosix(cwdPath);
+				if (homePath && stripTrailingSlashes(cwdPath) === stripTrailingSlashes(homePath)) {
+					isHome = true;
+				}
+			}
+			hasProc = Boolean(program);
+		}
+
+		if (!title && !hasProc) return { probed: false };
+
+		const result = { probed: true };
+		if (title) result.title = title;
+		if (hasProc) {
+			result.program = program;
+			result.cwd = cwd;
+			result.isShell = SHELL_PROGRAMS.has(program);
+			if (isHome) result.isHome = true;
+		} else if (cwd) {
+			result.cwd = cwd;
+			if (isHome) result.isHome = true;
+		}
+		return result;
 	} catch {
 		return { probed: false };
 	}
 }
 
+async function mapWithConcurrency(items, concurrency, worker) {
+	const results = new Array(items.length);
+	const limit = Math.max(1, Math.min(concurrency, items.length || 1));
+	let nextIndex = 0;
+
+	async function runWorker() {
+		while (true) {
+			const current = nextIndex;
+			if (current >= items.length) return;
+			nextIndex += 1;
+			results[current] = await worker(items[current], current);
+		}
+	}
+
+	await Promise.all(Array.from({ length: limit }, () => runWorker()));
+	return results;
+}
+
+function buildSelfPaneInfo(currentCwd, currentHome) {
+	const cwdPath = typeof currentCwd === "string" ? currentCwd.trim() : "";
+	if (!cwdPath) return undefined;
+	const cwd = basenamePosix(cwdPath);
+	if (!cwd) return undefined;
+	const homePath = typeof currentHome === "string" ? currentHome.trim() : "";
+	const isHome = Boolean(
+		homePath && stripTrailingSlashes(cwdPath) === stripTrailingSlashes(homePath),
+	);
+	return {
+		probed: true,
+		cwd,
+		...(isHome ? { isHome: true } : {}),
+	};
+}
+
 /**
  * Return a NEW inspect object whose windows carry `blocks` annotated with
- * per-pane info (title / foreground program). The current pane is never probed.
+ * per-pane info (title / foreground program / cwd).
+ *
+ * Uses tab-fair probing by default so large sessions (10–60+ tabs) are never blinded
+ * by earlier multi-pane tabs:
+ * - Current tab: probes up to `maxCurrentWindowPanes` (default 16) panes when `blockCount > 1`.
+ * - Every other tab (up to `maxTabProbes`, default 64): probes 1 representative pane
+ *   (preferring `focusedBlockId`, falling back to 1 extra pane if a default-named
+ *   multi-pane tab's focused pane is an idle shell).
+ * - If legacy `maxProbes` is explicitly provided, honors the flat probe cap.
  */
 export async function enrichInspectWithBlockInfo(inspect, execRex = runRex, options = {}) {
 	if (!inspect) return null;
-	const maxProbes = options.maxProbes ?? 16;
 	const currentBlockId = options.currentBlockId ?? getCurrentBlockId();
+	const selfInfo = buildSelfPaneInfo(options.currentCwd, options.currentHome);
 
-	let probeBudget = maxProbes;
-	const windows = await Promise.all(
-		inspect.windows.map(async (w) => {
-			const baseBlocks = w.blocks ?? w.blockIds.map((id) => ({ blockId: id, label: "" }));
-			const blocks = await Promise.all(
-				baseBlocks.map(async (b) => {
-					if (currentBlockId && b.blockId === currentBlockId) {
-						return { ...b, isSelf: true };
-					}
-					if (probeBudget <= 0) {
-						return { ...b, info: null, skipped: true };
-					}
-					probeBudget -= 1;
-					return { ...b, info: await probePane(b.blockId, execRex) };
-				}),
-			);
+	// Legacy flat-budget mode when caller explicitly specifies `maxProbes`.
+	if (options.maxProbes !== undefined) {
+		let probeBudget = options.maxProbes;
+		const windows = await Promise.all(
+			inspect.windows.map(async (w) => {
+				const baseBlocks = w.blocks ?? w.blockIds.map((id) => ({ blockId: id, label: "" }));
+				const blocks = await Promise.all(
+					baseBlocks.map(async (b) => {
+						if (currentBlockId && b.blockId === currentBlockId) {
+							return selfInfo ? { ...b, isSelf: true, info: selfInfo } : { ...b, isSelf: true };
+						}
+						if (probeBudget <= 0) {
+							return { ...b, info: null, skipped: true };
+						}
+						probeBudget -= 1;
+						return { ...b, info: await probePane(b.blockId, execRex) };
+					}),
+				);
+				return { ...w, blocks };
+			}),
+		);
+
+		const currentWindow = inspect.currentWindow
+			? (windows.find((w) => w.windowId === inspect.currentWindow.windowId) ?? null)
+			: null;
+		return { ...inspect, windows, currentWindow };
+	}
+
+	const currentWinId = inspect.currentWindow?.windowId ?? null;
+	const maxCurrentWindowPanes = options.maxCurrentWindowPanes ?? DEFAULT_MAX_CURRENT_WINDOW_PANES;
+	const maxTabProbes = options.maxTabProbes ?? DEFAULT_MAX_TAB_PROBES;
+	const probeCurrentWindowPanes = options.probeCurrentWindowPanes ?? true;
+	const concurrency = options.concurrency ?? DEFAULT_PROBE_CONCURRENCY;
+
+	let otherTabBudget = maxTabProbes;
+	const windows = await mapWithConcurrency(inspect.windows, concurrency, async (w) => {
+		const baseBlocks = w.blocks ?? w.blockIds.map((id) => ({ blockId: id, label: "" }));
+		const isCurrent = w.windowId === currentWinId;
+
+		if (isCurrent) {
+			let currentBudget =
+				probeCurrentWindowPanes && baseBlocks.length > 1 ? maxCurrentWindowPanes : 0;
+			const blocks = [];
+			const toProbe = [];
+
+			for (let i = 0; i < baseBlocks.length; i++) {
+				const b = baseBlocks[i];
+				if (currentBlockId && b.blockId === currentBlockId) {
+					blocks.push(selfInfo ? { ...b, isSelf: true, info: selfInfo } : { ...b, isSelf: true });
+				} else if (currentBudget > 0) {
+					currentBudget -= 1;
+					blocks.push({ ...b });
+					toProbe.push({ idx: i, blockId: b.blockId });
+				} else {
+					blocks.push({ ...b, info: null, skipped: true });
+				}
+			}
+
+			if (toProbe.length > 0) {
+				const probed = await mapWithConcurrency(toProbe, concurrency, async (item) => ({
+					idx: item.idx,
+					info: await probePane(item.blockId, execRex),
+				}));
+				for (const p of probed) {
+					blocks[p.idx] = { ...blocks[p.idx], info: p.info };
+				}
+			}
+
 			return { ...w, blocks };
-		}),
-	);
+		}
+
+		// Other tab: allocate at most 1 representative pane probe (+ 1 fallback if default-named multi-pane tab focused pane is idle shell).
+		if (baseBlocks.length === 0) {
+			return { ...w, blocks: [] };
+		}
+		if (otherTabBudget <= 0) {
+			return {
+				...w,
+				blocks: baseBlocks.map((b) => ({ ...b, info: null, skipped: true })),
+			};
+		}
+		otherTabBudget -= 1;
+
+		const repIdx = w.focusedBlockId
+			? Math.max(
+					0,
+					baseBlocks.findIndex((b) => b.blockId === w.focusedBlockId),
+				)
+			: 0;
+		const repBlock = baseBlocks[repIdx];
+		const repInfo = await probePane(repBlock.blockId, execRex);
+
+		let fallbackIdx = -1;
+		let fallbackInfo = null;
+		if (
+			isBuiltinWindowPlaceholder(w.label) &&
+			baseBlocks.length > 1 &&
+			repInfo.probed &&
+			!repInfo.title &&
+			repInfo.isShell
+		) {
+			fallbackIdx = repIdx === 0 ? 1 : 0;
+			fallbackInfo = await probePane(baseBlocks[fallbackIdx].blockId, execRex);
+		}
+
+		const blocks = baseBlocks.map((b, i) => {
+			if (i === repIdx) return { ...b, info: repInfo };
+			if (i === fallbackIdx) return { ...b, info: fallbackInfo };
+			return { ...b, info: null, skipped: true };
+		});
+
+		return { ...w, blocks };
+	});
 
 	const currentWindow = inspect.currentWindow
 		? (windows.find((w) => w.windowId === inspect.currentWindow.windowId) ?? null)
@@ -356,6 +582,114 @@ function windowBlocksForLayout(w) {
 	return w.blocks ?? w.blockIds.map((id) => ({ blockId: id, label: "" }));
 }
 
+function isIdleShellPane(b) {
+	return Boolean(b.info?.probed && !b.info.title && b.info.isShell);
+}
+
+/**
+ * Summarize all tabs in strict left-to-right order, computing working tabs,
+ * idle tabs, project distribution, and dominant project (>= 75% of working tabs).
+ */
+export function summarizeSessionTabs(inspect) {
+	const currentId = inspect.currentWindow?.windowId ?? null;
+	const workingTabs = [];
+	let idleTabCount = 0;
+
+	const projectCounts = new Map();
+
+	for (let i = 0; i < inspect.windows.length; i++) {
+		const w = inspect.windows[i];
+		const isCurrent = w.windowId === currentId;
+		const hasExplicitLabel = Boolean(w.label && !isBuiltinWindowPlaceholder(w.label));
+		const blocks = windowBlocksForLayout(w);
+
+		const probedBlocks = blocks.filter((b) => b.info?.probed);
+		const activeBlocks = blocks.filter(
+			(b) => b.isSelf || (b.info?.probed && (Boolean(b.info.title) || !b.info.isShell)),
+		);
+
+		const isIdle =
+			!isCurrent &&
+			!hasExplicitLabel &&
+			probedBlocks.length > 0 &&
+			activeBlocks.length === 0 &&
+			probedBlocks.every((b) => isIdleShellPane(b));
+
+		let project = null;
+		for (const b of [...activeBlocks, ...probedBlocks]) {
+			const candidate = extractProjectName(b.info);
+			if (candidate) {
+				project = candidate;
+				break;
+			}
+		}
+
+		let summary;
+		if (hasExplicitLabel) {
+			summary = isCurrent ? `Tab "${w.label}" (current)` : `Tab "${w.label}"`;
+		} else if (isCurrent) {
+			const otherPaneDescs = activeBlocks
+				.filter((b) => !b.isSelf)
+				.slice(0, 2)
+				.map((b) => describePane(b));
+			summary =
+				otherPaneDescs.length > 0
+					? `this conversation (current; other panes: ${otherPaneDescs.join("; ")})`
+					: "this conversation (current)";
+		} else if (activeBlocks.length > 0) {
+			summary = describePane(activeBlocks[0]);
+		} else if (probedBlocks.length > 0) {
+			summary = describePane(probedBlocks[0]);
+		} else {
+			summary = w.label ? `Tab "${w.label}" (no info)` : "(no info)";
+		}
+
+		const tabSummary = {
+			index: i + 1,
+			windowId: w.windowId,
+			label: w.label,
+			isCurrent,
+			hasExplicitLabel,
+			isIdle,
+			project,
+			summary,
+		};
+
+		if (isIdle) {
+			idleTabCount += 1;
+		} else {
+			workingTabs.push(tabSummary);
+			if (project) {
+				projectCounts.set(project, (projectCounts.get(project) ?? 0) + 1);
+			}
+		}
+	}
+
+	const projectStats = [...projectCounts.entries()]
+		.map(([name, count]) => ({ name, count }))
+		.sort((a, b) => b.count - a.count);
+
+	let dominantProject = null;
+	if (workingTabs.length >= 2 && projectStats.length > 0) {
+		const top = projectStats[0];
+		if (top.count >= 2 && top.count / workingTabs.length >= DOMINANT_PROJECT_RATIO) {
+			dominantProject = {
+				name: top.name,
+				count: top.count,
+				total: workingTabs.length,
+			};
+		}
+	}
+
+	return {
+		totalTabs: inspect.windows.length,
+		workingTabs,
+		idleTabCount,
+		projectStats,
+		dominantProject,
+	};
+}
+
 /** Signature of the per-pane layout, excluding the current tab's own label. */
 export function computeLayoutSignature(inspect) {
 	const currentId = inspect.currentWindow?.windowId ?? null;
@@ -370,32 +704,92 @@ export function computeLayoutSignature(inspect) {
 
 function buildLayoutLines(inspect) {
 	const currentId = inspect.currentWindow?.windowId ?? null;
-	const ordered = [
-		...inspect.windows.filter((w) => w.windowId === currentId),
-		...inspect.windows.filter((w) => w.windowId !== currentId),
-	];
+	const overview = summarizeSessionTabs(inspect);
 	const lines = [
-		"Session layout (tab → panes; pane info = terminal title or foreground program):",
+		"Session layout in left-to-right tab order (tab → panes; pane info = terminal title or foreground program):",
 	];
-	let rendered = 0;
-	let total = 0;
-	for (const w of ordered) total += windowBlocksForLayout(w).length;
-	for (const w of ordered) {
+
+	if (overview.projectStats.length > 0) {
+		const dist = overview.projectStats
+			.map((p) => `${p.name} (${p.count}/${overview.workingTabs.length})`)
+			.join(", ");
+		lines.push(
+			`Project distribution across working tabs: ${dist}${
+				overview.dominantProject
+					? ` [dominant project: ${overview.dominantProject.name}]`
+					: ""
+			}.`,
+		);
+	}
+
+	const renderWindow = (w, oneBasedIndex) => {
 		const isCurrent = w.windowId === currentId;
 		const tag = isCurrent
 			? " (current tab)"
 			: isBuiltinWindowPlaceholder(w.label)
 				? " (default name)"
 				: "";
-		lines.push(`- Tab \`${w.label || "(empty)"}\`${tag}:`);
-		for (const b of windowBlocksForLayout(w)) {
-			if (rendered >= MAX_LAYOUT_PANES) break;
+		const blocks = windowBlocksForLayout(w);
+		const project = blocks.map((b) => extractProjectName(b.info)).find(Boolean) ?? null;
+		const projSuffix = project ? ` [project: ${project}]` : "";
+		lines.push(`- Tab ${oneBasedIndex} \`${w.label || "(empty)"}\`${tag}${projSuffix}:`);
+
+		if (isCurrent) {
+			const toShow = blocks.slice(0, DEFAULT_MAX_CURRENT_WINDOW_PANES);
+			for (const b of toShow) {
+				lines.push(`  - ${describePane(b)}`);
+			}
+			if (blocks.length > toShow.length) {
+				lines.push(`  - … (+${blocks.length - toShow.length} more panes)`);
+			}
+			return;
+		}
+
+		// For other tabs, render probed panes (skip unprobed sibling panes to keep large sessions compact).
+		const probed = blocks.filter((b) => !b.skipped);
+		const toShow = probed.length > 0 ? probed : blocks.slice(0, 1);
+		for (const b of toShow) {
 			lines.push(`  - ${describePane(b)}`);
-			rendered += 1;
+		}
+		if (blocks.length > toShow.length) {
+			lines.push(`  - … (+${blocks.length - toShow.length} more panes in tab)`);
+		}
+	};
+
+	const totalTabs = inspect.windows.length;
+	if (totalTabs <= MAX_PROMPT_TABS) {
+		for (let i = 0; i < totalTabs; i++) {
+			renderWindow(inspect.windows[i], i + 1);
+		}
+		return lines;
+	}
+
+	// Large session (> 30 tabs): keep leftmost 15 tabs (anchors) + current tab (if middle) + last 5 tabs.
+	const headEnd = PROMPT_HEAD_TABS;
+	const tailStart = Math.max(headEnd, totalTabs - PROMPT_TAIL_TABS);
+	const currentIdx = inspect.windows.findIndex((w) => w.windowId === currentId);
+	const middleCurrent = currentIdx >= headEnd && currentIdx < tailStart ? currentIdx : -1;
+
+	for (let i = 0; i < headEnd; i++) {
+		renderWindow(inspect.windows[i], i + 1);
+	}
+	const omittedBefore = middleCurrent !== -1 ? middleCurrent - headEnd : tailStart - headEnd;
+	if (omittedBefore > 0) {
+		lines.push(
+			`- … (${omittedBefore} middle tabs omitted; included in project distribution above)`,
+		);
+	}
+	if (middleCurrent !== -1) {
+		renderWindow(inspect.windows[middleCurrent], middleCurrent + 1);
+		const omittedAfter = tailStart - (middleCurrent + 1);
+		if (omittedAfter > 0) {
+			lines.push(
+				`- … (${omittedAfter} middle tabs omitted; included in project distribution above)`,
+			);
 		}
 	}
-	if (total > rendered) {
-		lines.push(`  - … (+${total - rendered} more panes)`);
+	for (let i = tailStart; i < totalTabs; i++) {
+		renderWindow(inspect.windows[i], i + 1);
 	}
 	return lines;
 }
@@ -1177,7 +1571,7 @@ export function buildNamingInstructions(inspect, sessionMode, windowMode, option
 
 	if (sessionMode !== "manual-locked") {
 		lines.push(
-			"- Session naming (`sessionLabel`): the session label names the group of tabs. Derive it from every tab in the layout — use each tab's label, and for default-named tabs (e.g. `Window 1a2b3c4d`) use the pane titles under them; ignore tabs that are only idle shells. If only one tab has real work (including a single-tab session), the session label should match that tab's topic: call `rex_rename` with `sessionLabel` (omit `windowLabel` when the tab has only 1 pane). With several working tabs, choose a concise shared theme (e.g. `PR44363检视` + `PR44364检视` → `PR检视`); if they are unrelated, use a short umbrella or join the two main topics (e.g. `Clash排查与agy`) instead of copying only the current tab's topic. Capture the stable topic, not transient execution/batch/dispatch modifiers (avoid filler like `批量`, `并行`, `多个`, `调度`, `处理`, `意见`).",
+			"- Session naming (`sessionLabel`): the session label names the group of tabs. Derive it from every working tab in strict left-to-right order — use each tab's label, and for default-named tabs (e.g. `Window 1a2b3c4d`) use the pane titles under them; ignore idle-shell-only tabs. Follow this 4-level priority: (1) Single working tab: match that tab's topic — call `rex_rename` with `sessionLabel` (omit `windowLabel` when the tab has only 1 pane). (2) Shared task theme across working tabs (regardless of count): use one concise shared theme (e.g. `PR44363检视` + `PR44364检视` → `PR检视`). (3) Different tasks within the same or dominant project/repo (>=75% of working tabs, marked `[dominant project: ...]`): use that project/repo name directly (e.g. `sglang-forge`). (4) Unrelated working tabs across different projects: for 2 working tabs, join both concise topics (e.g. `Clash与字体`); for 3+ working tabs (3, 6, 15, 30+), anchor the LEFTMOST 2 working tabs in left-to-right order (do NOT prioritize the current tab) plus `等` / `-etc` WITHOUT any count number (e.g. `Clash、字体等`, `clash-font-etc`) — avoid vague buckets like `日常开发`, `杂项`, `多任务`, `misc-tasks`. Anti-drift: if the current session label is not a placeholder and already satisfies the applicable rule above, keep it unchanged. Capture the stable topic, not transient execution/batch/dispatch modifiers (avoid filler like `批量`, `并行`, `多个`, `调度`, `处理`, `意见`).",
 		);
 	}
 

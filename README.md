@@ -18,9 +18,13 @@
   - Session（侧边栏）与 Tab / Window（标签页）独立追踪；任一层只要你在 Rex UI、CLI 或自然语言要求下手动改过名，就会独立上锁，另一层仍可正常自动管理。
   - 多 Tab / 多 Split 处理同类子任务时，子层保持细粒度（如 `PR44363检视`），外层自动向上泛化为共同主题（如 `PR检视`）。
   - 跟随对话语言（简洁优先、按需可长：中文简短标签 / 英文小写短横线标签，避免无意义的“批量/并行/调度”等修饰词）。
-- **Session → Tab → Pane 全局布局感知**：
-  - 命名提示里会列出当前 Session 下每个 Tab 及其所有 Pane（Rex block）的终端标题（如 pi 的会话标题），没有标题时退化为前台进程与目录（如 `idle shell (zsh, in Codes)`）；当前 Pane 不探测，只标注为 `this conversation (you)`。
-  - 仅在多 Pane 分屏时综合其下所有 Pane 命名 Tab；单 Pane Tab 不自动改 Tab 名（直接让 Rex 显示该 Pane 自身的终端标题）。Session 名综合其下所有 Tab（默认名的 Tab 则看其 Pane 标题）命名；单 Tab 有实际工作时 Session 名跟随该 Tab 主题。
+- **可扩展的按 Tab 公平探测 + 4 级多 Tab 命名规则（支持 1～50+ Tab）**：
+  - **按 Tab 公平探测**：当前多 Pane Tab 独立探测最多 16 个分屏；其他最多 64 个 Tab 每个仅探测 1 个代表 Pane（优先 `focused_block_id`，并发限流），并行拉取终端标题与 `cwd` 项目信息，避免前面多分屏 Tab 挤占预算导致后续 Tab 失明。
+  - **严格保留从左到右 Tab 顺序 + 4 级命名优先级**：
+    1. **单工作 Tab**：Session 名跟随该 Tab 主题（单 Pane Tab 不自动改 Tab 名，直接穿透显示该 Pane 自身的终端标题）。
+    2. **共同任务主题**：多 Tab 做同类子任务 → 提炼共同主题（如 `PR44363检视` + `PR44364检视` → `PR检视`）。
+    3. **共同 / 主导项目（≥75%）**：不同任务但 ≥75% 工作 Tab 位于同一项目/仓库（自动排除 `~` 与 `Codes` 等通用容器目录）→ 直接使用项目名（如 `sglang-forge`）。
+    4. **跨项目无关 Tab**：2 个无关 Tab 拼接两个主题（如 `Clash与字体`）；3 个及以上（6、15、30+ Tab）按从左到右顺序锚定最左前 2 个工作 Tab + `等` / `-etc`（不带数字，如 `Clash、字体等`、`clash-font-etc`），配合防抖机制避免后续开新 Tab 时来回改名漂移。超过 30 个 Tab 时自动压缩为全量项目统计 + 最左 15 个 + 当前 Tab + 最后 5 个。
   - 仅在一次性命名完成前，布局（含 Pane 标题）变化时才会增量重新注入；完成后零探测、零注入。
 - **防绕过硬拦截 + 自动追踪 + 与 `pi-rex-hook` 共享状态**：
   - `PreToolUse` 会拦截绕过 MCP 直接通过 `run_command` 覆盖已锁定名称的 `rex session/window rename` 命令；`PostToolUse` / `Stop` 做兜底对账。
