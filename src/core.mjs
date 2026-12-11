@@ -1585,6 +1585,80 @@ export function buildNamingInstructions(inspect, sessionMode, windowMode, option
 	return lines.join("\n");
 }
 
+export function buildNamingDeltaInstructions(inspect, sessionMode, windowMode, options = {}) {
+	const sessionDisplay = inspect.sessionLabel ? `\`${inspect.sessionLabel}\`` : "(empty)";
+	const currentWin = inspect.currentWindow;
+	const windowDisplay = currentWin?.label ? `\`${currentWin.label}\`` : "(empty)";
+	const existingConversationTitle = options?.existingConversationTitle || null;
+	const prevSessionMode = options?.prevSessionMode ?? null;
+	const prevWindowMode = options?.prevWindowMode ?? null;
+	const prevBlockCount = options?.prevBlockCount ?? null;
+
+	const lines = ["## Rex Layout Update"];
+
+	const tabCount = inspect.windows.length;
+	lines.push(
+		`Current Rex session label: ${sessionDisplay} (${formatModeLabel(sessionMode)}; ${tabCount} ${tabCount === 1 ? "tab" : "tabs"}).`,
+	);
+
+	if (currentWin && windowMode) {
+		const paneCount = currentWin.blockCount;
+		lines.push(
+			`Current Rex tab (window) label: ${windowDisplay} (${formatModeLabel(windowMode)}; ${paneCount} ${paneCount === 1 ? "pane" : "panes"}).`,
+		);
+	}
+
+	lines.push(...buildLayoutLines(inspect));
+
+	if (existingConversationTitle) {
+		lines.push(
+			`Current conversation title: \`${existingConversationTitle}\` (already set — do NOT overwrite automatically).`,
+		);
+	}
+
+	const isMultiPaneTab = Boolean(currentWin && currentWin.blockCount > 1);
+	const prevIsMultiPane = prevBlockCount !== null ? prevBlockCount > 1 : null;
+
+	if (prevSessionMode && prevSessionMode !== sessionMode) {
+		if (sessionMode === "manual-locked") {
+			lines.push(
+				"- Session is now user-locked: do NOT pass `sessionLabel` automatically (only with `userRequested: true` when explicitly asked).",
+			);
+		} else if (sessionMode === "auto-managed") {
+			lines.push("- Session is now auto-managed (unlocked).");
+		}
+	}
+
+	if (currentWin && prevWindowMode && prevWindowMode !== windowMode) {
+		if (windowMode === "manual-locked") {
+			lines.push(
+				"- Current tab is now user-locked: do NOT pass `windowLabel` automatically (only with `userRequested: true` when explicitly asked).",
+			);
+		} else if (windowMode === "auto-managed") {
+			lines.push("- Current tab is now auto-managed (unlocked).");
+		}
+	}
+
+	if (
+		currentWin &&
+		windowMode !== "manual-locked" &&
+		prevIsMultiPane !== null &&
+		prevIsMultiPane !== isMultiPaneTab
+	) {
+		lines.push(
+			isMultiPaneTab
+				? "- Tab naming (`windowLabel`): this tab now has multiple panes — synthesize one concise shared theme from all panes under the current tab."
+				: "- Tab naming (`windowLabel`): this tab now has only 1 pane — do NOT pass `windowLabel` automatically.",
+		);
+	}
+
+	lines.push(
+		"- Apply the Rex Session & Tab Naming Policy injected earlier (skip if the one-time naming decision is already done).",
+	);
+
+	return lines.join("\n");
+}
+
 export function computeStateSignature(inspect, sessionMode, windowMode) {
 	const currentWin = inspect.currentWindow;
 	const namedOtherTabs = (currentWin

@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
 	buildCompletedNamingInstructions,
+	buildNamingDeltaInstructions,
 	buildNamingInstructions,
 	computeLayoutSignature,
 	computeStateSignature,
@@ -743,7 +744,72 @@ describe("layout-aware PreInvocation", () => {
 		paneTitle = "task B";
 		const changed = await handleHookEvent({ hookEventName: "PreInvocation", conversationId: "c-l" }, deps);
 		assert.equal(changed.injectSteps.length, 1);
-		assert.match(changed.injectSteps[0].systemMessage.systemMessage, /task B/);
+		const deltaMsg = changed.injectSteps[0].systemMessage.systemMessage;
+		assert.match(deltaMsg, /## Rex Layout Update/);
+		assert.match(deltaMsg, /task B/);
+		assert.doesNotMatch(deltaMsg, /4-level priority/);
+		assert.doesNotMatch(deltaMsg, /Always prefer calling the `rex_rename`/);
+	});
+
+	it("emits compact mode/pane delta on mid-turn transitions and full policy only once on unlock", async () => {
+		const dir = makeTempDir();
+		const storePath = path.join(dir, "labels.json");
+		saveStore(
+			{ "session:s1": { kind: "session", locked: true, server: "local", updatedAt: Date.now() } },
+			storePath,
+		);
+		let currentInspect = makeInspect({ sessionLabel: "锁定项目" });
+		const deps = {
+			isInRex: () => true,
+			storePath,
+			server: "local",
+			tmpDir: dir,
+			getBaseContext: async () => "ctx",
+			inspect: async () => currentInspect,
+			pruneClosedEntries: async () => 0,
+			renameScript: "/tmp/rename-conversation.mjs",
+			readConversationTitle: async () => null,
+		};
+
+		// SessionStart with locked 1-pane tab only injects short conv-title notice (fullPolicyInjected = false)
+		const start = await handleHookEvent({ hookEventName: "SessionStart", conversationId: "c-delta" }, deps);
+		assert.doesNotMatch(start.injectSteps[0].systemMessage.systemMessage, /4-level priority/);
+
+		// Unlock session -> now needs full Rex policy -> injects full policy once
+		saveStore(
+			{ "session:s1": { kind: "session", autoLabel: "锁定项目", locked: false, server: "local", updatedAt: Date.now() } },
+			storePath,
+		);
+		const afterUnlock = await handleHookEvent({ hookEventName: "PreInvocation", conversationId: "c-delta" }, deps);
+		assert.match(afterUnlock.injectSteps[0].systemMessage.systemMessage, /4-level priority/);
+
+		// Split current tab to 2 panes -> injects compact delta with 1-line multi-pane notice, not full policy
+		const splitWin = {
+			windowId: "window:w1",
+			label: "Window 1111",
+			blockIds: ["block:b1", "block:b2"],
+			blockCount: 2,
+		};
+		currentInspect = makeInspect({
+			sessionLabel: "锁定项目",
+			windows: [splitWin],
+			currentWindow: splitWin,
+		});
+		const afterSplit = await handleHookEvent({ hookEventName: "PreInvocation", conversationId: "c-delta" }, deps);
+		const splitMsg = afterSplit.injectSteps[0].systemMessage.systemMessage;
+		assert.match(splitMsg, /## Rex Layout Update/);
+		assert.match(splitMsg, /2 panes/);
+		assert.match(splitMsg, /now has multiple panes/);
+		assert.doesNotMatch(splitMsg, /4-level priority/);
+
+		// Direct unit check on buildNamingDeltaInstructions lock transition
+		const lockDelta = buildNamingDeltaInstructions(currentInspect, "manual-locked", "auto-managed", {
+			prevSessionMode: "auto-managed",
+			prevWindowMode: "auto-managed",
+			prevBlockCount: 2,
+		});
+		assert.match(lockDelta, /Session is now user-locked/);
+		assert.doesNotMatch(lockDelta, /4-level priority/);
 	});
 });
 

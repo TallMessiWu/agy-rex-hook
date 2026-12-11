@@ -25,6 +25,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
 	buildCompletedNamingInstructions,
+	buildNamingDeltaInstructions,
 	buildNamingInstructions,
 	computeLayoutSignature,
 	computeStateSignature,
@@ -366,6 +367,7 @@ export async function handleHookEvent(payload, deps = {}) {
 				convTitleRenamed: false,
 				needsConvTitle,
 				existingConversationTitle,
+				fullPolicyInjected: !noRexTarget,
 				updatedAt: Date.now(),
 			});
 
@@ -465,6 +467,7 @@ export async function handleHookEvent(payload, deps = {}) {
 					convTitleRenamed: false,
 					needsConvTitle,
 					existingConversationTitle,
+					fullPolicyInjected: !noRexTarget,
 					updatedAt: Date.now(),
 				});
 				const parts = [];
@@ -482,6 +485,7 @@ export async function handleHookEvent(payload, deps = {}) {
 
 			const existingConversationTitle =
 				prev.existingConversationTitle || (await readConvTitleFn(convId));
+			const noRexTarget = !needsRexAutoNaming(inspect, sessionMode, windowMode);
 			const needsConvTitle = Boolean(renameScript && !existingConversationTitle);
 			const probeCurrentWindowPanes = Boolean(
 				inspect.currentWindow &&
@@ -490,6 +494,11 @@ export async function handleHookEvent(payload, deps = {}) {
 			);
 			const enriched = (await enrichFn(inspect, { probeCurrentWindowPanes })) ?? inspect;
 			const layoutSig = computeLayoutSignature(enriched);
+			const stateOrLayoutChanged =
+				prev.signature !== signature || (prev.layoutSig ?? null) !== layoutSig;
+			const useCompactDelta = Boolean(prev.fullPolicyInjected) && !noRexTarget;
+			const nextFullPolicyInjected =
+				Boolean(prev.fullPolicyInjected) || (stateOrLayoutChanged && !noRexTarget);
 
 			saveConvSnapshot(snapshotPath, {
 				...prev,
@@ -502,21 +511,31 @@ export async function handleHookEvent(payload, deps = {}) {
 				turnStartSnapshot,
 				needsConvTitle,
 				existingConversationTitle,
+				fullPolicyInjected: nextFullPolicyInjected,
 				updatedAt: Date.now(),
 			});
 
-			if (prev.signature === signature && (prev.layoutSig ?? null) === layoutSig) {
+			if (!stateOrLayoutChanged) {
 				return {};
 			}
+
+			const deltaText = useCompactDelta
+				? buildNamingDeltaInstructions(enriched, sessionMode, windowMode, {
+						existingConversationTitle,
+						prevSessionMode: prev.sessionMode ?? null,
+						prevWindowMode: prev.windowMode ?? null,
+						prevBlockCount: prev.inspect?.currentWindow?.blockCount ?? null,
+					})
+				: buildNamingInstructions(enriched, sessionMode, windowMode, {
+						renameConversationScript: renameScript,
+						existingConversationTitle,
+					});
 
 			return {
 				injectSteps: [
 					{
 						systemMessage: {
-							systemMessage: buildNamingInstructions(enriched, sessionMode, windowMode, {
-								renameConversationScript: renameScript,
-								existingConversationTitle,
-							}),
+							systemMessage: deltaText,
 						},
 					},
 				],
